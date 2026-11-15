@@ -399,15 +399,12 @@ class PicToolboxPlugin(Star):
                     return
             event.stop_event()
             allow_drop = self._gif_speed_allow_frame_drop
-            speed_result = {"warning": None}
             def proc_speedup(inp, out):
-                _, actual_speed, warning = gif_speed.adjust_gif_speed(
+                gif_speed.adjust_gif_speed(
                     inp, out, speed, allow_frame_drop=allow_drop
                 )
-                speed_result["warning"] = warning
             async for r in self._download_and_process(
                 event, image_url, proc_speedup, "加速",
-                get_prefix=lambda: speed_result["warning"],
             ):
                 yield r
 
