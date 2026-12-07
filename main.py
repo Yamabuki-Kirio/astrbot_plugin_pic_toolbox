@@ -15,7 +15,7 @@ from astrbot.api.star import Context, Star
 from pathlib import Path
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
-from .meme import gif_speed, invert, flip, petpet, mirror, shoot, do, lash, behead, rotate, effects
+from .meme import gif_speed, gif_reverse, invert, flip, petpet, mirror, shoot, do, lash, behead, rotate, effects
 from .meme.input_source import acquire_image
 from .meme.qq_face import make_qq_face_source, qq_face_candidates
 from .meme.onebot_media import extract_onebot_media_source
@@ -89,7 +89,7 @@ class PicToolboxPlugin(Star):
         image_commands = {
             "万花筒", "像素化", "浮雕", "油画", "故障风", "反色",
             "左右翻转", "上下翻转", "顺时针", "逆时针", "对称",
-            "左对称", "右对称", "上对称", "下对称", "摸头", "发射", "调速", "加速",
+            "左对称", "右对称", "上对称", "下对称", "摸头", "发射", "调速", "加速", "倒放",
         }
         if (
             (not quoted_image_url or quoted_image_url.startswith("qqface://"))
@@ -407,6 +407,27 @@ class PicToolboxPlugin(Star):
                 event, image_url, proc_speedup, "加速",
             ):
                 yield r
+            return
+
+        # ── 倒放（动图帧序反转）──
+        if cmd_text == "倒放":
+            # 引用媒体时允许直接发「倒放」，无需 / 或开启 match_mode
+            bare_quoted_reverse = bool(quoted_image_url)
+            if (
+                not bare_quoted_reverse
+                and not self._match_mode
+                and not actual_cmd.startswith("/")
+            ):
+                return
+            image_url = quoted_image_url or self._extract_image_url(event)
+            if not image_url:
+                return
+            event.stop_event()
+            async for r in self._download_and_process(
+                event, image_url, gif_reverse.reverse_gif, "倒放",
+            ):
+                yield r
+            return
 
     # ── 从组件提取 ────────────────────────────
     @staticmethod
