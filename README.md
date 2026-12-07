@@ -127,6 +127,8 @@ QQNT 新表情素材运行时优先从 [QFace](https://github.com/koishijs/QFace
 | `enable_at_avatar` | `true` | 允许获取被 `@` 用户的头像 |
 | `match_mode` | `false` | 开启后可以省略指令前的 `/` |
 | `gif_speed_allow_frame_drop` | `false` | GIF 超过 50 FPS 时是否允许丢帧 |
+| `daily_user_limit` | `10` | 每位用户每日总调用上限（全功能集中计数，北京时间零点重置，`0` 表示不限制） |
+| `limit_whitelist_users` | `""` | 不受每日次数限制的白名单用户 ID / QQ 号（换行、逗号或空格分隔） |
 
 ## 安装
 

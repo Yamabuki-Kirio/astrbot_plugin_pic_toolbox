@@ -16,5 +16,17 @@
     "type": "bool",
     "default": false,
     "hint": "当调速倍率使帧率超过50FPS时，允许通过均匀丢帧达成目标倍率；关闭时自动回退到不超过50FPS的最高倍率"
+  },
+  "daily_user_limit": {
+    "description": "每人每日使用次数上限",
+    "type": "int",
+    "default": 10,
+    "hint": "所有图片处理和表情包功能集中合并计数，北京时间零点重置；设为 0 表示不限制"
+  },
+  "limit_whitelist_users": {
+    "description": "不限次数白名单用户",
+    "type": "text",
+    "default": "",
+    "hint": "填写不受每日次数限制的用户 ID / QQ 号，支持换行、逗号或空格分隔"
   }
 }

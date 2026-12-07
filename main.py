@@ -19,6 +19,7 @@ from .meme import gif_speed, gif_reverse, invert, flip, petpet, mirror, shoot, d
 from .meme.input_source import acquire_image
 from .meme.qq_face import make_qq_face_source, qq_face_candidates
 from .meme.onebot_media import extract_onebot_media_source
+from .meme.quota import DailyQuotaManager, parse_daily_limit, parse_whitelist
 
 QQ_AVATAR_URL = "http://q1.qlogo.cn/g?b=qq&nk={qq}&s=640"
 TMP_DIR = Path(get_astrbot_data_path()) / "plugin_data" / "pic_toolbox"
@@ -55,6 +56,11 @@ class PicToolboxPlugin(Star):
         self._enable_at_avatar = config.get("enable_at_avatar", True)
         self._match_mode = config.get("match_mode", False)
         self._gif_speed_allow_frame_drop = config.get("gif_speed_allow_frame_drop", False)
+        self._quota = DailyQuotaManager(
+            TMP_DIR / "daily_usage.json",
+            daily_limit=parse_daily_limit(config.get("daily_user_limit", 10), 10),
+            whitelist=parse_whitelist(config.get("limit_whitelist_users", "")),
+        )
         # 启动时清理旧临时文件（进程崩溃残留）
         self._cleanup_stale_tempfiles()
 
@@ -497,40 +503,73 @@ class PicToolboxPlugin(Star):
             logger.warning(f"[pic_toolbox] OneBot get_msg 读取引用媒体失败: {exc}")
             return None
 
+    @staticmethod
+    def _extract_user_id(event: AstrMessageEvent) -> str:
+        getter = getattr(event, "get_sender_id", None)
+        if callable(getter):
+            try:
+                sender_id = getter()
+                if sender_id:
+                    return str(sender_id).strip()
+            except Exception:
+                pass
+        message_obj = getattr(event, "message_obj", None)
+        for obj in (event, message_obj):
+            if obj is None:
+                continue
+            for attr in ("sender_id", "user_id", "uin"):
+                val = getattr(obj, attr, None)
+                if val:
+                    return str(val).strip()
+        return "unknown"
+
     async def _download_and_process(self, event: AstrMessageEvent,
                                      image_url: str, processor, label: str,
                                      get_prefix=None):
-        uid = uuid.uuid4().hex[:8]  # 每次请求唯一标识，避免并发冲突
-        input_path = os.path.join(TMP_DIR, f"pt_in_{os.getpid()}_{uid}.tmp")
+        user_id = self._extract_user_id(event)
+        allowed, used, limit, reserved_quota = self._quota.reserve(user_id)
+        if not allowed:
+            yield event.plain_result(
+                f"今日图片处理工具箱使用次数已达上限（{used}/{limit} 次），请明日零点后再试。"
+            )
+            return
+
+        committed = False
+        input_path = None
         output_path = None
-        loop = asyncio.get_event_loop()
-        ok = await loop.run_in_executor(None, _download_sync, image_url, input_path)
-        if not ok:
-            try:
-                os.remove(input_path)
-            except OSError:
-                pass
-            yield event.plain_result("图片读取失败，请重新发送或稍后重试。")
-            return
-
-        ext = ".gif" if _is_gif(input_path) else ".png"
-        output_path = os.path.join(TMP_DIR, f"pt_out_{os.getpid()}_{uid}{ext}")
-
         try:
-            await loop.run_in_executor(None, processor, input_path, output_path)
-        except Exception as e:
-            logger.error(f"[pic_toolbox] {label} 失败: {e}")
+            uid = uuid.uuid4().hex[:8]  # 每次请求唯一标识，避免并发冲突
+            input_path = os.path.join(TMP_DIR, f"pt_in_{os.getpid()}_{uid}.tmp")
+            loop = asyncio.get_event_loop()
+            ok = await loop.run_in_executor(None, _download_sync, image_url, input_path)
+            if not ok:
+                yield event.plain_result("图片读取失败，请重新发送或稍后重试。")
+                return
+
+            ext = ".gif" if _is_gif(input_path) else ".png"
+            output_path = os.path.join(TMP_DIR, f"pt_out_{os.getpid()}_{uid}{ext}")
+
             try:
-                os.remove(output_path)
-            except OSError:
-                pass
-            yield event.plain_result(f"处理失败: {e}")
-            return
+                await loop.run_in_executor(None, processor, input_path, output_path)
+            except Exception as e:
+                logger.error(f"[pic_toolbox] {label} 失败: {e}")
+                try:
+                    os.remove(output_path)
+                except OSError:
+                    pass
+                yield event.plain_result(f"处理失败: {e}")
+                return
+
+            self._quota.commit(user_id, reserved=reserved_quota)
+            committed = True
         finally:
-            try:
-                os.remove(input_path)
-            except OSError:
-                pass
+            if input_path:
+                try:
+                    os.remove(input_path)
+                except OSError:
+                    pass
+            if not committed:
+                self._quota.release(user_id, reserved=reserved_quota)
 
         if get_prefix:
             prefix_text = get_prefix()
@@ -556,8 +595,15 @@ class PicToolboxPlugin(Star):
 
     async def _dual_avatar(self, event: AstrMessageEvent, at_qq: str, processor):
         """双头像处理：指令者 + 被 @ 者。"""
-        sender_qq = event.get_sender_id()
-        loop = asyncio.get_event_loop()
+        sender_qq = self._extract_user_id(event)
+        allowed, used, limit, reserved_quota = self._quota.reserve(sender_qq)
+        if not allowed:
+            yield event.plain_result(
+                f"今日图片处理工具箱使用次数已达上限（{used}/{limit} 次），请明日零点后再试。"
+            )
+            return
+
+        committed = False
         uid = uuid.uuid4().hex[:8]
         c_path = os.path.join(TMP_DIR, f"pt_da_c_{os.getpid()}_{uid}.png")
         t_path = os.path.join(TMP_DIR, f"pt_da_t_{os.getpid()}_{uid}.png")
@@ -570,19 +616,27 @@ class PicToolboxPlugin(Star):
                 except OSError:
                     pass
 
-        ok1 = await loop.run_in_executor(None, _download_sync, QQ_AVATAR_URL.format(qq=sender_qq), c_path)
-        ok2 = await loop.run_in_executor(None, _download_sync, QQ_AVATAR_URL.format(qq=at_qq), t_path)
-        if ok1 and ok2:
+        try:
+            loop = asyncio.get_event_loop()
+            ok1 = await loop.run_in_executor(None, _download_sync, QQ_AVATAR_URL.format(qq=sender_qq), c_path)
+            ok2 = await loop.run_in_executor(None, _download_sync, QQ_AVATAR_URL.format(qq=at_qq), t_path)
+            if not (ok1 and ok2):
+                yield event.plain_result("下载失败")
+                return
+
             try:
                 processor(c_path, t_path, o_path)
-                yield event.chain_result([Comp.Image(file=str(o_path))])
             except Exception as e:
                 yield event.plain_result(f"失败: {e}")
                 try:
                     os.remove(o_path)
                 except OSError:
                     pass
-            _clean_inputs()
+                return
+
+            self._quota.commit(sender_qq, reserved=reserved_quota)
+            committed = True
+            yield event.chain_result([Comp.Image(file=str(o_path))])
             out = o_path
             async def _cleanup():
                 await asyncio.sleep(10)
@@ -592,9 +646,10 @@ class PicToolboxPlugin(Star):
                 except OSError:
                     pass
             asyncio.ensure_future(_cleanup())
-        else:
+        finally:
             _clean_inputs()
-            yield event.plain_result("下载失败")
+            if not committed:
+                self._quota.release(sender_qq, reserved=reserved_quota)
 
     @staticmethod
     def _cleanup_stale_tempfiles():
