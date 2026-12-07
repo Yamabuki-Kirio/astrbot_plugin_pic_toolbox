@@ -13,19 +13,25 @@ TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
-from meme.quota import DailyQuotaManager, parse_daily_limit, parse_whitelist
+from meme.quota import DailyQuotaManager, parse_daily_limit, parse_id_limits, parse_whitelist
 from test_reverse import _load_plugin_module, _make_colored_frames
 
 
 class _QuotaEvent:
-    def __init__(self, sender_id: str, message_str: str, messages: list):
+    def __init__(self, sender_id: str, message_str: str, messages: list, group_id: str = "", unified_msg_origin: str = ""):
         self._sender_id = str(sender_id)
+        self._group_id = str(group_id)
+        if unified_msg_origin:
+            self.unified_msg_origin = unified_msg_origin
         self.message_str = message_str
         self._messages = messages
         self.stopped = False
 
     def get_sender_id(self):
         return self._sender_id
+
+    def get_group_id(self):
+        return self._group_id
 
     def get_messages(self):
         return self._messages
@@ -127,6 +133,50 @@ class DailyQuotaManagerTest(unittest.TestCase):
         mgr_wl = DailyQuotaManager(self.root / "wl.json", daily_limit=1, whitelist="10001")
         self.assertEqual(mgr_wl.reserve("10001"), (True, 0, 0, False))
         self.assertEqual(mgr_wl.reserve("10002"), (True, 0, 1, True))
+
+    def test_parse_id_limits_and_group_user_priority_with_shared_usage(self):
+        raw = "# 注释\n10001:5\n10002 = 0\n10003：12, bad-row; 10004 -2\n10001 8"
+        self.assertEqual(parse_id_limits(raw), {"10001": 8, "10002": 0, "10003": 12})
+        self.assertEqual(parse_id_limits({"g1": "3", "g2": 0, "bad": True}), {"g1": 3, "g2": 0})
+
+        mgr = DailyQuotaManager(
+            self.root / "scoped.json",
+            daily_limit=10,
+            whitelist="90001",
+            user_limits="10005:6\n90001:1",
+            group_limits="2002:3\n3003:0",
+        )
+        # 优先级：whitelist > user_limits > group_limits > global
+        self.assertEqual(mgr.resolve_limit("90001", "2002"), (False, 0, ""))
+        self.assertEqual(mgr.resolve_limit("10005", "2002"), (True, 6, "user"))
+        self.assertEqual(mgr.resolve_limit("10001", "2002"), (True, 3, "group"))
+        self.assertEqual(mgr.resolve_limit("10001", "3003"), (True, 0, "group"))
+        self.assertEqual(mgr.resolve_limit("10001", "1001"), (True, 10, "global"))
+
+        # 同一用户跨群共用当日已用次数：A 群用 3 次后 B 群受 3 次限额拦截，但回 A 群仍能继续用
+        for _ in range(3):
+            allowed, _, _, reserved, src = mgr.reserve_with_source("10001", "1001")
+            self.assertTrue(allowed)
+            self.assertEqual(src, "global")
+            mgr.commit("10001", reserved=reserved)
+
+        self.assertEqual(mgr.reserve_with_source("10001", "2002"), (False, 3, 3, False, "group"))
+        self.assertEqual(mgr.reserve_with_source("10001", "1001"), (True, 3, 10, True, "global"))
+        # B 群其他用户仍有独立的 3 次额度
+        self.assertEqual(mgr.reserve_with_source("10002", "2002"), (True, 0, 3, True, "group"))
+        # 群设为 0 直接拦截
+        self.assertEqual(mgr.reserve_with_source("10002", "3003"), (False, 0, 0, False, "group"))
+
+        # 全局关闭时，仅设置了群/单独限额的群和用户依然受限
+        mgr_global_off = DailyQuotaManager(
+            self.root / "scoped_off.json",
+            daily_limit=0,
+            user_limits="10005:2",
+            group_limits="2002:1",
+        )
+        self.assertEqual(mgr_global_off.reserve_with_source("10001", "1001"), (True, 0, 0, False, ""))
+        self.assertEqual(mgr_global_off.reserve_with_source("10001", "2002"), (True, 0, 1, True, "group"))
+        self.assertEqual(mgr_global_off.reserve_with_source("10005", "1001"), (True, 0, 2, True, "user"))
 
 
 class PluginUnifiedQuotaIntegrationTest(unittest.IsolatedAsyncioTestCase):
@@ -265,6 +315,69 @@ class PluginUnifiedQuotaIntegrationTest(unittest.IsolatedAsyncioTestCase):
         os.utime(usage_file, (old_time, old_time))
         plugin._cleanup_stale_tempfiles()
         self.assertTrue(usage_file.exists())
+
+    async def test_per_group_and_per_user_limits_end_to_end(self):
+        plugin = self.plugin_mod.PicToolboxPlugin(
+            context=None,
+            config={
+                "daily_user_limit": 4,
+                "group_daily_limits": "2002:2\n3003:0",
+                "user_daily_limits": "10005:3",
+                "limit_whitelist_users": "90001",
+            },
+        )
+
+        # 10001 在 A 群（未配置，默认 4 次）先画 2 次
+        for _ in range(2):
+            res = await self._run_cmd(
+                plugin,
+                _QuotaEvent("10001", "/反色", [self.comp_mod.Plain("/反色"), self.comp_mod.Image(file=str(self.png_path))], group_id="1001"),
+            )
+            self.assertEqual(res[0][0], "chain")
+            Path(res[0][1][0].file).unlink(missing_ok=True)
+
+        # 去到 B 群（2002 限制每人 2 次），共用已用 2 次，应提示本群限额上限
+        res_b = await self._run_cmd(
+            plugin,
+            _QuotaEvent("10001", "/反色", [self.comp_mod.Plain("/反色"), self.comp_mod.Image(file=str(self.png_path))], group_id="2002"),
+        )
+        self.assertEqual(res_b[0], ("plain", "今日图片处理工具箱使用次数已达上限（2/2 次，本群限额），请明日零点后再试。"))
+
+        # 回 A 群还能继续画第 3 次
+        res_a3 = await self._run_cmd(
+            plugin,
+            _QuotaEvent("10001", "/反色", [self.comp_mod.Plain("/反色"), self.comp_mod.Image(file=str(self.png_path))], group_id="1001"),
+        )
+        self.assertEqual(res_a3[0][0], "chain")
+        Path(res_a3[0][1][0].file).unlink(missing_ok=True)
+
+        # 单独用户限额（10005:3）在 B 群（2002:2）走单独限额 3 次，且第 4 次在双头像路径提示单独限额
+        for _ in range(3):
+            res_u = await self._run_cmd(
+                plugin,
+                _QuotaEvent("10005", "/反色", [self.comp_mod.Plain("/反色"), self.comp_mod.Image(file=str(self.png_path))], group_id="2002"),
+            )
+            self.assertEqual(res_u[0][0], "chain")
+            Path(res_u[0][1][0].file).unlink(missing_ok=True)
+
+        res_u_block = await self._run_cmd(
+            plugin,
+            _QuotaEvent("10005", "/操你 @20002", [self.comp_mod.Plain("/操你 "), self.comp_mod.At(qq="20002")], group_id="2002"),
+        )
+        self.assertEqual(res_u_block[0], ("plain", "今日图片处理工具箱使用次数已达上限（3/3 次，单独限额），请明日零点后再试。"))
+
+        # 通过 unified_msg_origin 也能识别 0 限额群（3003:0）
+        res_zero = await self._run_cmd(
+            plugin,
+            _QuotaEvent(
+                "10008",
+                "/反色",
+                [self.comp_mod.Plain("/反色"), self.comp_mod.Image(file=str(self.png_path))],
+                group_id="",
+                unified_msg_origin="aiocqhttp:GroupMessage:3003",
+            ),
+        )
+        self.assertEqual(res_zero[0], ("plain", "今日图片处理工具箱使用次数已达上限（0/0 次，本群限额），请明日零点后再试。"))
 
 
 if __name__ == "__main__":

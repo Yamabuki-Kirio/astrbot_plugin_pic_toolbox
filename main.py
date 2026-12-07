@@ -60,6 +60,8 @@ class PicToolboxPlugin(Star):
             TMP_DIR / "daily_usage.json",
             daily_limit=parse_daily_limit(config.get("daily_user_limit", 10), 10),
             whitelist=parse_whitelist(config.get("limit_whitelist_users", "")),
+            user_limits=config.get("user_daily_limits", ""),
+            group_limits=config.get("group_daily_limits", ""),
         )
         # 启动时清理旧临时文件（进程崩溃残留）
         self._cleanup_stale_tempfiles()
@@ -523,15 +525,49 @@ class PicToolboxPlugin(Star):
                     return str(val).strip()
         return "unknown"
 
+    @staticmethod
+    def _extract_group_id(event: AstrMessageEvent) -> str:
+        getter = getattr(event, "get_group_id", None)
+        if callable(getter):
+            try:
+                group_id = getter()
+                if group_id:
+                    return str(group_id).strip()
+            except Exception:
+                pass
+        message_obj = getattr(event, "message_obj", None)
+        for obj in (event, message_obj):
+            if obj is None:
+                continue
+            val = getattr(obj, "group_id", None)
+            if val:
+                return str(val).strip()
+        umo = getattr(event, "unified_msg_origin", None)
+        if umo:
+            parts = str(umo).split(":", 2)
+            if len(parts) == 3 and "group" in parts[1].lower() and parts[2].strip():
+                return parts[2].strip()
+        return ""
+
+    def _reserve_quota(self, event: AstrMessageEvent) -> tuple[str, str, bool]:
+        user_id = self._extract_user_id(event)
+        group_id = self._extract_group_id(event)
+        allowed, used, limit, reserved_quota, source = self._quota.reserve_with_source(user_id, group_id)
+        if not allowed:
+            suffix = "，本群限额" if source == "group" else ("，单独限额" if source == "user" else "")
+            return (
+                user_id,
+                f"今日图片处理工具箱使用次数已达上限（{used}/{limit} 次{suffix}），请明日零点后再试。",
+                False,
+            )
+        return user_id, "", reserved_quota
+
     async def _download_and_process(self, event: AstrMessageEvent,
                                      image_url: str, processor, label: str,
                                      get_prefix=None):
-        user_id = self._extract_user_id(event)
-        allowed, used, limit, reserved_quota = self._quota.reserve(user_id)
-        if not allowed:
-            yield event.plain_result(
-                f"今日图片处理工具箱使用次数已达上限（{used}/{limit} 次），请明日零点后再试。"
-            )
+        user_id, quota_error, reserved_quota = self._reserve_quota(event)
+        if quota_error:
+            yield event.plain_result(quota_error)
             return
 
         committed = False
@@ -595,12 +631,9 @@ class PicToolboxPlugin(Star):
 
     async def _dual_avatar(self, event: AstrMessageEvent, at_qq: str, processor):
         """双头像处理：指令者 + 被 @ 者。"""
-        sender_qq = self._extract_user_id(event)
-        allowed, used, limit, reserved_quota = self._quota.reserve(sender_qq)
-        if not allowed:
-            yield event.plain_result(
-                f"今日图片处理工具箱使用次数已达上限（{used}/{limit} 次），请明日零点后再试。"
-            )
+        sender_qq, quota_error, reserved_quota = self._reserve_quota(event)
+        if quota_error:
+            yield event.plain_result(quota_error)
             return
 
         committed = False

@@ -1,4 +1,4 @@
-"""每用户每日使用次数限制：全功能集中合并计数，按北京时间自然日零点重置。"""
+"""每用户每日使用次数限制：全功能集中合并计数，支持按群聊与单独用户覆盖，按北京时间零点重置。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import time
 import uuid
 
 _BEIJING_TZ = timezone(timedelta(hours=8))
+_ID_LIMIT_LINE_RE = re.compile(r"^([^\s:：=]+)\s*(?:[:：=]|\s+)\s*(\d+)$")
 
 
 def parse_daily_limit(value, default: int = 10) -> int:
@@ -36,6 +37,39 @@ def parse_whitelist(value) -> set[str]:
     return {str(item).strip() for item in raw_items if str(item).strip()}
 
 
+def parse_id_limits(value) -> dict[str, int]:
+    """解析 ID:次数 映射配置（支持多行/逗号/分号文本、列表或字典）。"""
+    limits: dict[str, int] = {}
+    if not value:
+        return limits
+    if isinstance(value, dict):
+        for raw_key, raw_limit in value.items():
+            target_id = str(raw_key or "").strip()
+            if not target_id or any(ch.isspace() for ch in target_id) or isinstance(raw_limit, bool):
+                continue
+            limit_text = str(raw_limit).strip()
+            if re.fullmatch(r"\d+", limit_text):
+                limits[target_id] = int(limit_text)
+        return limits
+
+    if isinstance(value, (list, tuple)):
+        entries = [str(item or "") for item in value]
+    else:
+        entries = re.split(r"[\r\n,，;；]+", str(value))
+
+    for raw_entry in entries:
+        entry = str(raw_entry or "").strip()
+        if not entry or entry.startswith("#"):
+            continue
+        match = _ID_LIMIT_LINE_RE.match(entry)
+        if not match:
+            continue
+        target_id, raw_limit = match.group(1).strip(), match.group(2)
+        if target_id:
+            limits[target_id] = int(raw_limit)
+    return limits
+
+
 class DailyQuotaManager:
     """线程安全的每日用量管理器（预留 -> 成功后扣减 -> 失败自动释放）。"""
 
@@ -43,12 +77,16 @@ class DailyQuotaManager:
         self,
         storage_path: str | Path,
         daily_limit: int = 10,
-        whitelist: set[str] | list[str] | tuple[str, ...] | None = None,
+        whitelist: set[str] | list[str] | tuple[str, ...] | str | None = None,
+        user_limits: dict[str, int] | list[str] | str | None = None,
+        group_limits: dict[str, int] | list[str] | str | None = None,
         clock=None,
     ):
         self.storage_path = Path(storage_path)
         self.daily_limit = parse_daily_limit(daily_limit, 10)
         self.whitelist = parse_whitelist(whitelist)
+        self.user_limits = parse_id_limits(user_limits)
+        self.group_limits = parse_id_limits(group_limits)
         self.clock = clock or time.time
         self._lock = threading.RLock()
         self._reserved: dict[str, int] = {}
@@ -119,19 +157,39 @@ class DailyQuotaManager:
         else:
             self._reserved[uid] = current - 1
 
-    def reserve(self, user_id: str) -> tuple[bool, int, int, bool]:
-        """预留 1 次使用名额，返回 (allowed, used, limit, reserved_flag)。"""
+    def resolve_limit(self, user_id: str, group_id: str = "") -> tuple[bool, int, str]:
+        """按优先级解析当前生效的每日次数上限，返回 (limit_enabled, limit, source)。"""
+        uid = self._normalize_user_id(user_id)
+        gid = str(group_id or "").strip()
+        if uid in self.whitelist:
+            return False, 0, ""
+        if uid in self.user_limits:
+            return True, self.user_limits[uid], "user"
+        if gid and gid in self.group_limits:
+            return True, self.group_limits[gid], "group"
+        if self.daily_limit > 0:
+            return True, self.daily_limit, "global"
+        return False, 0, ""
+
+    def reserve_with_source(self, user_id: str, group_id: str = "") -> tuple[bool, int, int, bool, str]:
+        """预留 1 次使用名额并返回限额来源，返回 (allowed, used, limit, reserved_flag, source)。"""
         uid = self._normalize_user_id(user_id)
         with self._lock:
             self._ensure_today_locked()
             used = self._users.get(uid, 0)
-            if self.daily_limit <= 0 or uid in self.whitelist:
-                return True, used, 0, False
+            enabled, limit, source = self.resolve_limit(uid, group_id)
+            if not enabled:
+                return True, used, 0, False, ""
             reserved = self._reserved.get(uid, 0)
-            if used + reserved + 1 > self.daily_limit:
-                return False, used, self.daily_limit, False
+            if used + reserved + 1 > limit:
+                return False, used, limit, False, source
             self._reserved[uid] = reserved + 1
-            return True, used, self.daily_limit, True
+            return True, used, limit, True, source
+
+    def reserve(self, user_id: str, group_id: str = "") -> tuple[bool, int, int, bool]:
+        """预留 1 次使用名额，返回 (allowed, used, limit, reserved_flag)。"""
+        allowed, used, limit, reserved_flag, _ = self.reserve_with_source(user_id, group_id)
+        return allowed, used, limit, reserved_flag
 
     def commit(self, user_id: str, reserved: bool = True) -> int:
         """处理成功后扣减预留并记入当日总次数，返回最新已用次数。"""
@@ -154,9 +212,10 @@ class DailyQuotaManager:
             self._ensure_today_locked()
             self._release_reserved_locked(uid)
 
-    def usage_of(self, user_id: str) -> tuple[int, int]:
-        """查询用户今日已用次数与每日上限，返回 (used, daily_limit)。"""
+    def usage_of(self, user_id: str, group_id: str = "") -> tuple[int, int]:
+        """查询用户今日已用次数与当前上下文生效上限，返回 (used, limit)。"""
         uid = self._normalize_user_id(user_id)
         with self._lock:
             self._ensure_today_locked()
-            return self._users.get(uid, 0), self.daily_limit
+            enabled, limit, _ = self.resolve_limit(uid, group_id)
+            return self._users.get(uid, 0), (limit if enabled else 0)
