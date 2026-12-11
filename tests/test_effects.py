@@ -56,6 +56,39 @@ class EffectsTest(unittest.TestCase):
             self.assertTrue(result.is_animated)
             self.assertEqual(result.n_frames, 2)
             self.assertEqual(result.info.get("loop"), 0)
+            self.assertEqual(result.size, (600, 600))
+            total = 0
+            for index in range(result.n_frames):
+                result.seek(index)
+                total += result.info["duration"]
+            self.assertEqual(total, 200)
+
+    def test_sampling_preserves_all_frame_time(self):
+        frames, durations = effects._sample_animation(list(range(77)), [40] * 77, 24)
+        self.assertEqual(len(frames), 24)
+        self.assertEqual(sum(durations), 3080)
+        self.assertEqual(frames[0], 0)
+        self.assertEqual(durations[-1], 160)
+
+    def test_bounded_encoder_rejects_oversize_and_removes_output(self):
+        output = self.root / "too-large.gif"
+        with Image.open(self.png) as im:
+            frames = [im.convert("RGBA")]
+        with self.assertRaisesRegex(ValueError, "体积限制"):
+            effects._save_bounded_kaleidoscope(frames, [100], str(output), 2, max_bytes=1)
+        self.assertFalse(output.exists())
+
+    def test_bounded_encoder_preserves_fractional_timeline_and_loop(self):
+        output = self.root / "timing.gif"
+        frames = [Image.new("RGB", (20, 20), (i * 20, 10, 40)) for i in range(12)]
+        effects._save_bounded_kaleidoscope(frames, [1000 / 24] * 12, str(output), 3)
+        with Image.open(output) as im:
+            self.assertEqual(im.info["loop"], 3)
+            total = 0
+            for index in range(im.n_frames):
+                im.seek(index)
+                total += im.info["duration"]
+            self.assertEqual(total, 500)
 
     def test_input_source_accepts_local_absolute_path(self):
         output = self.root / "copied-local.png"
