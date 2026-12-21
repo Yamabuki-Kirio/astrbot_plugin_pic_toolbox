@@ -190,3 +190,7 @@ QQNT 表情索引由 [koishijs/QFace](https://github.com/koishijs/QFace) 提供�
 ## 许可证
 
 本项目继续遵循 [AGPL-3.0](LICENSE)。
+
+## 关于 Anthropic 的使用声明
+
+本仓库维护者 Yamabuki-Kirio 请求 Anthropic 及其关联方不要抓取或使用本仓库内容进行模型训练、微调、蒸馏或评测。此声明仅表达维护者意愿，不修改现有许可，也不增加任何使用限制。
