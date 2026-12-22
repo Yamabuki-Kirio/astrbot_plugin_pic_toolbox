@@ -20,6 +20,15 @@ from .meme.input_source import acquire_image
 from .meme.qq_face import make_qq_face_source, qq_face_candidates
 from .meme.onebot_media import extract_onebot_media_source
 from .meme.quota import DailyQuotaManager, parse_daily_limit, parse_whitelist
+from .meme.content_guard import (
+    ALLOW_SCOPE,
+    ContentGuard,
+    DEFAULT_ALLOW_MARGIN,
+    DEFAULT_THRESHOLD,
+    MIRROR_COMMAND_LABELS,
+)
+from .meme.moderation import try_group_ban
+from .meme.webui import PicToolboxWebUI
 
 QQ_AVATAR_URL = "http://q1.qlogo.cn/g?b=qq&nk={qq}&s=640"
 TMP_DIR = Path(get_astrbot_data_path()) / "plugin_data" / "pic_toolbox"
@@ -53,9 +62,29 @@ class PicToolboxPlugin(Star):
         super().__init__(context)
         if config is None:
             config = {}
+        self._config = config
         self._enable_at_avatar = config.get("enable_at_avatar", True)
         self._match_mode = config.get("match_mode", False)
         self._gif_speed_allow_frame_drop = config.get("gif_speed_allow_frame_drop", False)
+        self._enable_content_guard = bool(config.get("enable_content_guard", True))
+        raw_scope = str(config.get("guard_scope", "all") or "all").strip()
+        self._guard_scope = raw_scope if raw_scope in {"all", "mirror_only"} else "all"
+        self._guard_threshold = float(config.get("guard_threshold", DEFAULT_THRESHOLD) or DEFAULT_THRESHOLD)
+        self._guard_allow_margin = float(config.get("guard_allow_margin", DEFAULT_ALLOW_MARGIN) if config.get("guard_allow_margin") is not None else DEFAULT_ALLOW_MARGIN)
+        try:
+            self._guard_ban_seconds = max(0, min(2592000, int(config.get("guard_ban_seconds", 30))))
+        except (TypeError, ValueError):
+            self._guard_ban_seconds = 30
+        self._guard_deduct_quota = bool(config.get("guard_deduct_quota", False))
+        self._guard_model_path = str(config.get("guard_model_path", "") or "").strip()
+        self._guard = ContentGuard(
+            TMP_DIR,
+            model_path=self._guard_model_path,
+            default_threshold=self._guard_threshold,
+            allow_margin=self._guard_allow_margin,
+        )
+        self._webui = PicToolboxWebUI(self)
+        self._webui.register()
         self._quota = DailyQuotaManager(
             TMP_DIR / "daily_usage.json",
             daily_limit=parse_daily_limit(config.get("daily_user_limit", 10), 10),
@@ -65,6 +94,70 @@ class PicToolboxPlugin(Star):
         )
         # 启动时清理旧临时文件（进程崩溃残留）
         self._cleanup_stale_tempfiles()
+
+    def get_guard_settings(self) -> dict:
+        return {
+            "enable_content_guard": self._enable_content_guard,
+            "guard_scope": self._guard_scope,
+            "guard_threshold": self._guard.default_threshold,
+            "guard_allow_margin": self._guard.allow_margin,
+            "guard_ban_seconds": self._guard_ban_seconds,
+            "guard_deduct_quota": self._guard_deduct_quota,
+            "guard_model_path": self._guard_model_path,
+        }
+
+    def apply_guard_settings(self, values: dict) -> None:
+        if "enable_content_guard" in values:
+            self._enable_content_guard = bool(values["enable_content_guard"])
+        if "guard_scope" in values:
+            scope = str(values["guard_scope"] or "all").strip()
+            if scope not in {"all", "mirror_only"}:
+                raise ValueError("生效范围仅支持 all 或 mirror_only")
+            self._guard_scope = scope
+        if "guard_ban_seconds" in values:
+            raw_ban = values["guard_ban_seconds"]
+            if isinstance(raw_ban, bool):
+                raise ValueError("禁言秒数格式错误")
+            self._guard_ban_seconds = max(0, min(2592000, int(raw_ban)))
+        if "guard_deduct_quota" in values:
+            self._guard_deduct_quota = bool(values["guard_deduct_quota"])
+        th = values.get("guard_threshold") if "guard_threshold" in values else None
+        mg = values.get("guard_allow_margin") if "guard_allow_margin" in values else None
+        mp = values.get("guard_model_path") if "guard_model_path" in values else None
+        if mp is not None:
+            self._guard_model_path = str(mp or "").strip()
+        self._guard.update_defaults(default_threshold=th, allow_margin=mg, model_path=mp)
+        self._guard_threshold = self._guard.default_threshold
+        self._guard_allow_margin = self._guard.allow_margin
+
+        if isinstance(self._config, dict):
+            self._config["enable_content_guard"] = self._enable_content_guard
+            self._config["guard_scope"] = self._guard_scope
+            self._config["guard_threshold"] = self._guard_threshold
+            self._config["guard_allow_margin"] = self._guard_allow_margin
+            self._config["guard_ban_seconds"] = self._guard_ban_seconds
+            self._config["guard_deduct_quota"] = self._guard_deduct_quota
+            self._config["guard_model_path"] = self._guard_model_path
+            saver = getattr(self._config, "save_config", None)
+            if callable(saver):
+                saver()
+
+    def _should_guard(self, label: str) -> bool:
+        if not self._enable_content_guard:
+            return False
+        if self._guard_scope == "mirror_only":
+            return label in MIRROR_COMMAND_LABELS
+        return True
+
+    @staticmethod
+    def _is_admin_event(event: AstrMessageEvent) -> bool:
+        checker = getattr(event, "is_admin", None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker())
+        except Exception:
+            return False
 
     # ── 参照 pic_mirror 的指令解析 ─────────────
     @filter.event_message_type(EventMessageType.ALL, priority=10000)
@@ -98,6 +191,7 @@ class PicToolboxPlugin(Star):
             "万花筒", "像素化", "浮雕", "油画", "故障风", "反色",
             "左右翻转", "上下翻转", "顺时针", "逆时针", "对称",
             "左对称", "右对称", "上对称", "下对称", "摸头", "发射", "调速", "加速", "倒放",
+            "拉黑图", "放行图", "测黑图",
         }
         if (
             (not quoted_image_url or quoted_image_url.startswith("qqface://"))
@@ -106,6 +200,18 @@ class PicToolboxPlugin(Star):
             onebot_source = await self._extract_onebot_quoted_source(event)
             if onebot_source:
                 quoted_image_url = onebot_source
+
+        # ── 管理员黑名单图库指令（仅 / 前缀 + 管理员）────────
+        if actual_cmd.startswith("/"):
+            head, *rest = cmd_text.split(maxsplit=1)
+            arg = rest[0].strip() if rest else ""
+            if head in {"拉黑图", "放行图", "黑图列表", "删黑图", "测黑图"}:
+                if not self._is_admin_event(event):
+                    return
+                event.stop_event()
+                async for r in self._handle_guard_admin(event, head, arg, quoted_image_url):
+                    yield r
+                return
 
         at_qq = None if quoted_image_url else self._extract_at_qq(event)
 
@@ -582,6 +688,30 @@ class PicToolboxPlugin(Star):
                 yield event.plain_result("图片读取失败，请重新发送或稍后重试。")
                 return
 
+            if self._should_guard(label):
+                try:
+                    guard_res = await loop.run_in_executor(
+                        None, self._guard.check_image, input_path, label
+                    )
+                except Exception as exc:
+                    logger.warning(f"[pic_toolbox] 图片拦截检查异常（已放行）: {exc}")
+                    guard_res = None
+                if guard_res is not None and guard_res.blocked:
+                    ban_duration = (
+                        guard_res.ban_seconds
+                        if guard_res.ban_seconds is not None
+                        else self._guard_ban_seconds
+                    )
+                    banned, ban_reason = await try_group_ban(event, ban_duration)
+                    self._guard.record_check(
+                        label, guard_res, banned=banned, ban_reason=ban_reason
+                    )
+                    if self._guard_deduct_quota:
+                        self._quota.commit(user_id, reserved=reserved_quota)
+                        committed = True
+                    yield event.plain_result(guard_res.reply)
+                    return
+
             ext = ".gif" if _is_gif(input_path) else ".png"
             output_path = os.path.join(TMP_DIR, f"pt_out_{os.getpid()}_{uid}{ext}")
 
@@ -703,5 +833,103 @@ class PicToolboxPlugin(Star):
         except OSError:
             pass
 
+    async def _handle_guard_admin(
+        self,
+        event: AstrMessageEvent,
+        head: str,
+        arg: str,
+        quoted_image_url: str | None,
+    ):
+        if head == "黑图列表":
+            state = self._guard.get_state()
+            lines = [
+                f"拦截开关：{'开启' if self._enable_content_guard else '关闭'} | 模型：{state['model'].get('name') or state['model'].get('engine')}",
+                f"默认阈值：{self._guard.default_threshold:.2f} | 默认禁言：{self._guard_ban_seconds}s | 扣次：{'是' if self._guard_deduct_quota else '否'}",
+            ]
+            for rule in state["rules"]:
+                status = "启用" if rule["enabled"] else "停用"
+                lines.append(f"- {rule['name']} ({rule['id']}, {status}): {len(rule['refs'])} 张 | 回复「{rule['reply']}」")
+            lines.append(f"- 防误杀对照图 ({ALLOW_SCOPE}): {len(state['allow_refs'])} 张")
+            yield event.plain_result("\n".join(lines))
+            return
+
+        if head == "删黑图":
+            parts = arg.split(maxsplit=1)
+            if len(parts) != 2:
+                yield event.plain_result("用法：/删黑图 <分类名或allow> <参考图ID或文件名>")
+                return
+            scope_key, ref_key = parts[0].strip(), parts[1].strip()
+            if scope_key == ALLOW_SCOPE:
+                scope_id = ALLOW_SCOPE
+            else:
+                rule = self._guard.get_rule(scope_key)
+                if rule is None:
+                    yield event.plain_result(f"未找到分类：{scope_key}")
+                    return
+                scope_id = rule.id
+            ok = self._guard.delete_ref(scope_id, ref_key)
+            yield event.plain_result("已删除参考图。" if ok else "未找到对应参考图。")
+            return
+
+        image_url = quoted_image_url or self._extract_image_url(event)
+        if not image_url:
+            yield event.plain_result("请引用或附带一张图片。")
+            return
+
+        uid = uuid.uuid4().hex[:8]
+        tmp_path = os.path.join(TMP_DIR, f"pt_guard_{os.getpid()}_{uid}.tmp")
+        loop = asyncio.get_event_loop()
+        try:
+            ok = await loop.run_in_executor(None, _download_sync, image_url, tmp_path)
+            if not ok:
+                yield event.plain_result("图片读取失败，请重新发送或稍后重试。")
+                return
+            if head == "测黑图":
+                res = await loop.run_in_executor(
+                    None, lambda: self._guard.check_image(tmp_path, "测黑图", record_log=False)
+                )
+                lines = [
+                    f"结论：{'会拦截' if res.blocked else '放行'}（{res.match_type}，{res.elapsed_ms} ms）",
+                    f"白名单对照分：{res.allow_score:.4f}",
+                ]
+                for info in res.scores_by_rule.values():
+                    lines.append(f"- {info['name']}: {info['score']:.4f} / 阈值 {info['threshold']:.2f}（{info['count']} 张）")
+                if res.blocked:
+                    lines.append(f"命中：{res.rule_name} → 回复「{res.reply}」（参考图 {res.matched_ref}）")
+                yield event.plain_result("\n".join(lines))
+                return
+
+            raw_bytes = Path(tmp_path).read_bytes()
+            if head == "放行图":
+                item = await loop.run_in_executor(
+                    None, self._guard.add_ref, ALLOW_SCOPE, raw_bytes, "qq_upload.png"
+                )
+                tip = "已存在（自动去重）" if item.get("duplicate") else f"已加入防误杀对照图（ID: {item['id']}）"
+                yield event.plain_result(tip)
+                return
+
+            # /拉黑图 <分类名>
+            if not arg:
+                yield event.plain_result("用法：引用图片发送 /拉黑图 <分类名>，例如 /拉黑图 熊喵喵")
+                return
+            rule = self._guard.get_rule(arg)
+            if rule is None:
+                rule = self._guard.upsert_rule(name=arg, reply=f"禁止{arg}")
+            item = await loop.run_in_executor(
+                None, self._guard.add_ref, rule.id, raw_bytes, "qq_upload.png"
+            )
+            if item.get("duplicate"):
+                yield event.plain_result(f"该图片已在「{rule.name}」参考库中（ID: {item['id']}）。")
+            else:
+                state_tip = "已完成 DINOv2 特征提取" if item.get("embedded") else "已保存（当前仅 dHash 模式）"
+                yield event.plain_result(f"已加入「{rule.name}」参考库（ID: {item['id']}，{state_tip}）。")
+        except Exception as exc:
+            yield event.plain_result(f"操作失败：{exc}")
+        finally:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
     async def terminate(self):
-        pass
+        self._webui.closed = True

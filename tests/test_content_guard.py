@@ -1,0 +1,324 @@
+import asyncio
+import base64
+from io import BytesIO
+from pathlib import Path
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+
+from meme.content_guard import ALLOW_SCOPE, ContentGuard, sample_image_frames
+from meme.moderation import check_ban_permission, try_group_ban
+from test_reverse import _load_plugin_module
+
+
+def _img_bytes(color, size=(64, 64), fmt="PNG", pattern=None) -> bytes:
+    im = Image.new("RGB", size, color)
+    if pattern == "blob":
+        draw = ImageDraw.Draw(im)
+        w, h = size
+        draw.ellipse((int(w * 0.12), int(h * 0.10), int(w * 0.68), int(h * 0.72)), fill=(250, 240, 220))
+        draw.rectangle((int(w * 0.55), int(h * 0.58), int(w * 0.92), int(h * 0.92)), fill=(30, 40, 90))
+    elif pattern == "stripe":
+        draw = ImageDraw.Draw(im)
+        for x in range(0, size[0], 8):
+            draw.rectangle((x, 0, x + 3, size[1]), fill=(255 - color[0], 255 - color[1], 255 - color[2]))
+    elif pattern == "circle":
+        draw = ImageDraw.Draw(im)
+        draw.ellipse((10, 10, size[0] - 10, size[1] - 10), fill=(255, 255, 255))
+    buf = BytesIO()
+    im.save(buf, format=fmt)
+    return buf.getvalue()
+
+
+def _animated_gif_bytes(colors) -> bytes:
+    frames = [Image.new("RGB", (48, 48), c) for c in colors]
+    buf = BytesIO()
+    frames[0].save(
+        buf,
+        format="GIF",
+        save_all=True,
+        append_images=frames[1:],
+        duration=80,
+        loop=0,
+    )
+    return buf.getvalue()
+
+
+def _color_embedder(im: Image.Image) -> np.ndarray:
+    """确定性轻量向量桩：用平均 RGB 方向模拟余弦相似度。"""
+    arr = np.asarray(im.convert("RGB"), dtype=np.float32)
+    mean = arr.mean(axis=(0, 1)) + 1.0
+    vec = np.zeros(8, dtype=np.float32)
+    vec[:3] = mean
+    return vec
+
+
+class _FakeBot:
+    def __init__(self, roles: dict[str, str], fail_ban: bool = False):
+        self.roles = roles
+        self.fail_ban = fail_ban
+        self.bans: list[tuple[int, int, int]] = []
+
+    async def get_group_member_info(self, group_id: int, user_id: int):
+        return {"role": self.roles.get(str(user_id), "member")}
+
+    async def set_group_ban(self, group_id: int, user_id: int, duration: int):
+        if self.fail_ban:
+            raise RuntimeError("boom")
+        self.bans.append((group_id, user_id, duration))
+
+
+class _FakeEvent:
+    def __init__(
+        self,
+        *,
+        sender_id="20002",
+        group_id="10001",
+        self_id="99999",
+        message_str="",
+        messages=None,
+        bot=None,
+        admin=False,
+    ):
+        self._sender_id = str(sender_id)
+        self._group_id = str(group_id)
+        self._self_id = str(self_id)
+        self.message_str = message_str
+        self._messages = messages or []
+        self.bot = bot
+        self._admin = admin
+        self.stopped = False
+
+    def get_sender_id(self):
+        return self._sender_id
+
+    def get_group_id(self):
+        return self._group_id
+
+    def get_self_id(self):
+        return self._self_id
+
+    def get_messages(self):
+        return self._messages
+
+    def is_admin(self):
+        return self._admin
+
+    def stop_event(self):
+        self.stopped = True
+
+    def plain_result(self, text: str):
+        return ("plain", text)
+
+    def chain_result(self, chain):
+        return ("chain", chain)
+
+
+class ContentGuardUnitTests(unittest.TestCase):
+    def test_default_rules_and_empty_bank_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = ContentGuard(tmp, embedder=_color_embedder)
+            state = guard.get_state()
+            self.assertEqual([r["name"] for r in state["rules"]], ["熊喵喵", "鼠鼠"])
+
+            img_path = Path(tmp) / "query.png"
+            img_path.write_bytes(_img_bytes((220, 40, 40)))
+            res = guard.check_image(img_path, "对称")
+            self.assertFalse(res.blocked)
+            self.assertEqual(res.reason, "no_refs")
+
+    def test_rule_crud_and_empty_rules_persist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = ContentGuard(tmp, embedder=_color_embedder)
+            custom = guard.upsert_rule(name="测试分类", reply="禁止测试", ban_seconds=45, threshold=0.75)
+            self.assertEqual(custom.ban_seconds, 45)
+            self.assertEqual(custom.threshold, 0.75)
+
+            self.assertTrue(guard.delete_rule("xiongmiao"))
+            self.assertTrue(guard.delete_rule("shushu"))
+            self.assertTrue(guard.delete_rule(custom.id))
+
+            reloaded = ContentGuard(tmp, embedder=_color_embedder)
+            self.assertEqual(reloaded.get_state()["rules"], [])
+
+    def test_upload_dedup_exact_sha256_and_allow_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = ContentGuard(tmp, embedder=_color_embedder)
+            red_bytes = _img_bytes((220, 30, 30), pattern="stripe")
+            first = guard.add_ref("xiongmiao", red_bytes, "ref.png")
+            dup = guard.add_ref("xiongmiao", red_bytes, "ref2.png")
+            self.assertFalse(first["duplicate"])
+            self.assertTrue(dup["duplicate"])
+
+            q_path = Path(tmp) / "q.png"
+            q_path.write_bytes(red_bytes)
+            res = guard.check_image(q_path, "对称")
+            self.assertTrue(res.blocked)
+            self.assertEqual(res.rule_name, "熊喵喵")
+            self.assertEqual(res.reply, "禁止熊喵喵")
+            self.assertEqual(res.match_type, "sha256")
+
+            # 添加到白名单对照图后优先放行
+            guard.add_ref(ALLOW_SCOPE, red_bytes, "allow.png")
+            res2 = guard.check_image(q_path, "对称")
+            self.assertFalse(res2.blocked)
+            self.assertEqual(res2.match_type, "allow_sha256")
+
+    def test_embedding_match_margin_and_animated_frame_sampling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = ContentGuard(tmp, embedder=_color_embedder, default_threshold=0.95, allow_margin=0.05)
+            guard.add_ref("shushu", _img_bytes((240, 20, 20)), "red.png")
+            # 动图中间帧为红色，应被抽帧命中
+            gif_path = Path(tmp) / "anim.gif"
+            gif_path.write_bytes(_animated_gif_bytes([(20, 200, 20), (238, 22, 22), (20, 20, 200)]))
+            frames = sample_image_frames(gif_path, max_frames=3)
+            self.assertEqual(len(frames), 3)
+
+            res = guard.check_image(gif_path, "加速")
+            self.assertTrue(res.blocked)
+            self.assertEqual(res.rule_name, "鼠鼠")
+            self.assertEqual(res.match_type, "dinov2")
+
+            # 加入极相近白名单图，触发 margin 放行
+            guard.add_ref(ALLOW_SCOPE, _img_bytes((236, 24, 24)), "near_allow.png")
+            res_allow = guard.check_image(gif_path, "加速")
+            self.assertFalse(res_allow.blocked)
+            self.assertEqual(res_allow.reason, "allow_margin")
+
+    def test_dhash_fallback_without_onnx_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = ContentGuard(tmp, model_path=str(Path(tmp) / "missing.onnx"))
+            base = _img_bytes((200, 120, 40), size=(128, 128), pattern="blob")
+            guard.add_ref("xiongmiao", base, "base.png")
+
+            # 缩小尺寸 + JPEG 重压缩，无 ONNX 仍能通过 dHash 拦截
+            im = Image.open(BytesIO(base)).resize((64, 64), Image.BICUBIC)
+            q_path = Path(tmp) / "recompressed.jpg"
+            im.save(q_path, format="JPEG", quality=80)
+            res = guard.check_image(q_path, "对称")
+            self.assertTrue(res.blocked)
+            self.assertEqual(res.match_type, "dhash")
+
+    def test_moderation_permissions_and_graceful_fallback(self):
+        async def run():
+            # 普通成员 -> Bot 管理员可禁言
+            bot_ok = _FakeBot({"99999": "admin", "20002": "member"})
+            evt_ok = _FakeEvent(bot=bot_ok)
+            banned, reason = await try_group_ban(evt_ok, 30)
+            self.assertTrue(banned)
+            self.assertEqual(reason, "")
+            self.assertEqual(bot_ok.bans, [(10001, 20002, 30)])
+
+            # Bot 非管理员 -> 降级
+            bot_member = _FakeBot({"99999": "member", "20002": "member"})
+            banned2, reason2 = await try_group_ban(_FakeEvent(bot=bot_member), 30)
+            self.assertFalse(banned2)
+            self.assertIn("管理员", reason2)
+
+            # 目标为群主 -> 降级
+            bot_owner_target = _FakeBot({"99999": "admin", "20002": "owner"})
+            can_ban, reason3 = await check_ban_permission(bot_owner_target, 10001, 20002, 99999)
+            self.assertFalse(can_ban)
+            self.assertIn("群主", reason3)
+
+            # 禁用禁言（0 秒）或私聊
+            self.assertEqual(await try_group_ban(evt_ok, 0), (False, "disabled"))
+            self.assertEqual(await try_group_ban(_FakeEvent(group_id="", bot=bot_ok), 30), (False, "not_group"))
+
+        asyncio.run(run())
+
+    def test_plugin_blocks_without_deducting_quota_and_respects_mirror_scope(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                mod, comp_mod = _load_plugin_module(tmp_path)
+                bot = _FakeBot({"99999": "admin", "20002": "member"})
+                plugin = mod.PicToolboxPlugin(
+                    types.SimpleNamespace(),
+                    config={
+                        "daily_user_limit": 1,
+                        "enable_content_guard": True,
+                        "guard_scope": "all",
+                        "guard_ban_seconds": 30,
+                        "guard_deduct_quota": False,
+                    },
+                )
+                plugin._guard._custom_embedder = _color_embedder
+
+                bad_bytes = _img_bytes((220, 40, 40), pattern="stripe")
+                bad_path = tmp_path / "bad.png"
+                bad_path.write_bytes(bad_bytes)
+                plugin._guard.add_ref("xiongmiao", bad_bytes, "ref.png")
+
+                # 命中拦截：跳过处理、不扣次、回复固定文案、触发 30s 禁言
+                evt = _FakeEvent(
+                    bot=bot,
+                    message_str="对称",
+                    messages=[comp_mod.Reply(chain=[comp_mod.Image(file=str(bad_path))])],
+                )
+                results = [item async for item in plugin.handle_all_commands(evt)]
+                self.assertEqual(results, [("plain", "禁止熊喵喵")])
+                self.assertEqual(bot.bans, [(10001, 20002, 30)])
+                self.assertEqual(plugin._quota.usage_of("20002")[0], 0)
+                self.assertEqual(len(plugin._guard.get_state()["recent"]), 1)
+
+                # 改为 mirror_only 后，非对称指令 /反色 应正常放行并扣次
+                plugin.apply_guard_settings({"guard_scope": "mirror_only"})
+                evt2 = _FakeEvent(
+                    bot=bot,
+                    message_str="/反色",
+                    messages=[comp_mod.Reply(chain=[comp_mod.Image(file=str(bad_path))])],
+                )
+                results2 = [item async for item in plugin.handle_all_commands(evt2)]
+                self.assertEqual(len(results2), 1)
+                self.assertEqual(results2[0][0], "chain")
+                self.assertEqual(plugin._quota.usage_of("20002")[0], 1)
+
+                # 管理员 /黑图列表 与 /测黑图
+                evt_list = _FakeEvent(admin=True, message_str="/黑图列表")
+                list_res = [item async for item in plugin.handle_all_commands(evt_list)]
+                self.assertIn("熊喵喵", list_res[0][1])
+
+                evt_test = _FakeEvent(
+                    admin=True,
+                    message_str="/测黑图",
+                    messages=[comp_mod.Reply(chain=[comp_mod.Image(file=str(bad_path))])],
+                )
+                test_res = [item async for item in plugin.handle_all_commands(evt_test)]
+                self.assertIn("会拦截", test_res[0][1])
+
+                # 非管理员不能调用 /拉黑图
+                evt_non_admin = _FakeEvent(
+                    admin=False,
+                    message_str="/拉黑图 熊喵喵",
+                    messages=[comp_mod.Reply(chain=[comp_mod.Image(file=str(bad_path))])],
+                )
+                non_admin_res = [item async for item in plugin.handle_all_commands(evt_non_admin)]
+                self.assertEqual(non_admin_res, [])
+                self.assertFalse(evt_non_admin.stopped)
+
+                # WebUI 鉴权拒绝未登录或 api_key 会话
+                fake_req = types.SimpleNamespace(username="api_key:bad", query={})
+                with patch.dict(plugin._webui.authorize.__globals__, {"request": fake_req}):
+                    res_denied = await plugin._webui.state()
+                    self.assertEqual(res_denied["status"], "error")
+                fake_req.username = "admin"
+                with patch.dict(plugin._webui.authorize.__globals__, {"request": fake_req}):
+                    res_ok = await plugin._webui.state()
+                    self.assertEqual(res_ok["status"], "ok")
+                    self.assertEqual(res_ok["data"]["settings"]["guard_ban_seconds"], 30)
+
+        asyncio.run(run())
+
+
+if __name__ == "__main__":
+    unittest.main()

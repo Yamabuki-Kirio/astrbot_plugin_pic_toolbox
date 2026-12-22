@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## v1.5.0 (2026-12-22)
+
+- 新增纯 CPU 本地图片拦截（`meme/content_guard.py`）：SHA-256 + dHash + DINOv2-small ONNX（零 LLM 调用，优先使用 `model_int8.onnx`），动图自动抽 3 帧提特征，支持分类独立阈值/文案/禁言时长与防误杀白名单对照图
+- 新增群聊娱乐禁言辅助（`meme/moderation.py`）：独立实现 `check_ban_permission` + `set_group_ban`，默认禁言 `30` 秒（`0` 禁用），无权限/管理员/群主/私聊自动降级仅发固定文案
+- 命中拦截默认**不扣除**用户每日使用次数（`guard_deduct_quota: false`），跳过图片处理并立即发送对应固定文案
+- 新增 AstrBot 原生管理视图 `views/图片拦截设置/` 与接口（`meme/webui.py`）：支持分类管理、多图拖拽上传、防误杀对照图、上传图片实测打分、参数配置与最近检测记录
+- 新增管理员指令：`/拉黑图 <分类名>`、`/放行图`、`/黑图列表`、`/删黑图 <分类名或allow> <ID>`、`/测黑图`
+
 ## v1.4.4 (2026-12-07)
 
 - 新增 `group_daily_limits` 按群聊每日限额与 `user_daily_limits` 单独用户每日限额配置（每行 `群号:次数` / `用户ID:次数`，兼容 `=`、`：`、空格分隔）

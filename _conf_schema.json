@@ -40,5 +40,63 @@
     "type": "text",
     "default": "",
     "hint": "填写不受每日次数限制的用户 ID / QQ 号，支持换行、逗号或空格分隔"
+  },
+  "enable_content_guard": {
+    "description": "启用本地 CPU 图片拦截",
+    "type": "bool",
+    "default": true,
+    "hint": "处理前使用本地 SHA-256 + dHash + DINOv2-small ONNX 比对黑名单参考图（零 LLM 调用）。参考图库为空时不会拦截任何图片。"
+  },
+  "guard_scope": {
+    "description": "图片拦截生效范围",
+    "type": "string",
+    "options": ["all", "mirror_only"],
+    "default": "all",
+    "hint": "all：拦截全部单图处理指令（含对称、加速、倒放等）；mirror_only：仅拦截对称类指令"
+  },
+  "guard_threshold": {
+    "description": "默认相似度阈值",
+    "type": "float",
+    "default": 0.68,
+    "slider": {
+      "min": 0.3,
+      "max": 0.98,
+      "step": 0.01
+    },
+    "hint": "DINOv2-small 余弦相似度达到该阈值且领先白名单对照图后拦截，建议在 Views「图片拦截设置 → 实测打分」中校准"
+  },
+  "guard_allow_margin": {
+    "description": "防误杀对照图领先差值",
+    "type": "float",
+    "default": 0.05,
+    "slider": {
+      "min": 0.0,
+      "max": 0.5,
+      "step": 0.01
+    },
+    "hint": "当上传了白名单对照图（如真熊猫）时，命中分类得分必须比对照图最高分至少高出该值才拦截"
+  },
+  "guard_ban_seconds": {
+    "description": "命中拦截默认禁言秒数",
+    "type": "int",
+    "default": 30,
+    "slider": {
+      "min": 0,
+      "max": 600,
+      "step": 5
+    },
+    "hint": "仅在群聊且 Bot 权限足够时生效，权限不足会自动降级为仅发送固定文案；设为 0 表示仅提示不禁言"
+  },
+  "guard_deduct_quota": {
+    "description": "命中拦截后是否扣当日次数",
+    "type": "bool",
+    "default": false,
+    "hint": "关闭时命中黑名单不扣用户当日使用次数"
+  },
+  "guard_model_path": {
+    "description": "自定义 DINOv2 ONNX 模型路径",
+    "type": "string",
+    "default": "",
+    "hint": "留空自动查找 plugin_data/pic_toolbox/models/dinov2-small/model_int8.onnx 或 model.onnx"
   }
 }

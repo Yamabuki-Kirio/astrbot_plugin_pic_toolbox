@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>图片处理工具箱 · 图片拦截设置</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <header class="hero">
+      <div>
+        <p class="eyebrow">PIC TOOLBOX / CONTENT GUARD</p>
+        <h1>本地 CPU 图片拦截库</h1>
+        <p class="subtitle">纯本地 SHA-256 + dHash + DINOv2-small ONNX 比对，零 LLM 调用。命中后跳过处理、发送固定文案，并可选娱乐禁言。</p>
+      </div>
+      <div class="model-pill" id="modelPill">加载中…</div>
+    </header>
+
+    <section class="stats" id="statsBar">
+      <div><span>拦截开关</span><strong id="statEnabled">—</strong></div>
+      <div><span>生效范围</span><strong id="statScope">—</strong></div>
+      <div><span>默认禁言</span><strong id="statBan">—</strong></div>
+      <div><span>扣当日次数</span><strong id="statQuota">—</strong></div>
+    </section>
+
+    <nav class="tabs" aria-label="页面导航">
+      <button type="button" class="tab active" data-tab="library">参考图库</button>
+      <button type="button" class="tab" data-tab="tester">实测打分</button>
+      <button type="button" class="tab" data-tab="settings">拦截设置</button>
+      <button type="button" class="tab" data-tab="logs">拦截记录</button>
+    </nav>
+
+    <div id="toast" class="toast" role="status" aria-live="polite">正在连接 AstrBot…</div>
+
+    <section id="tab-library" class="panel active">
+      <div class="panel-head">
+        <div>
+          <h2>黑名单分类</h2>
+          <p>每个分类支持拖拽或点击多图上传（GIF/APNG 自动抽 3 帧提特征）。建议为不同子画风各传 2~5 张。</p>
+        </div>
+        <button type="button" id="toggleNewRule" class="btn primary">+ 新增分类</button>
+      </div>
+
+      <form id="newRuleForm" class="card inline-form" hidden>
+        <div class="form-grid">
+          <label>分类名称
+            <input type="text" id="newRuleName" placeholder="例如：某表情包" maxlength="40" required>
+          </label>
+          <label>拦截回复文案
+            <input type="text" id="newRuleReply" placeholder="留空默认：禁止{分类名}" maxlength="200">
+          </label>
+          <label>单独禁言秒数（留空跟随默认）
+            <input type="number" id="newRuleBan" min="0" max="2592000" step="1" placeholder="跟随默认">
+          </label>
+          <label>单独阈值（留空跟随默认）
+            <input type="number" id="newRuleThreshold" min="0.30" max="0.98" step="0.01" placeholder="跟随默认">
+          </label>
+        </div>
+        <div class="actions">
+          <button type="button" id="cancelNewRule" class="btn ghost">取消</button>
+          <button type="submit" class="btn primary">创建分类</button>
+        </div>
+      </form>
+
+      <div id="rulesList" class="rules-list"></div>
+
+      <div class="card allow-card">
+        <div class="rule-head">
+          <div>
+            <h3>防误杀对照图（白名单）</h3>
+            <p class="muted">放入容易误伤的正常图（例如真熊猫、普通猫）。当来图和对照图太接近且领先差值不足时自动放行。</p>
+          </div>
+          <label class="btn secondary upload-btn">
+            上传对照图
+            <input type="file" id="allowUploadInput" accept="image/*" multiple hidden>
+          </label>
+        </div>
+        <div class="dropzone" data-scope="allow">拖拽图片到这里上传至「防误杀对照图」</div>
+        <div id="allowRefs" class="thumb-grid"></div>
+      </div>
+    </section>
+
+    <section id="tab-tester" class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>上传图片实测打分</h2>
+          <p>不会触发发送或禁言，也不会写入拦截记录。用黑名单图和正常图分别试几张即可校准阈值。</p>
+        </div>
+      </div>
+      <div class="card">
+        <label class="tester-drop" id="testerDrop">
+          <input type="file" id="testerInput" accept="image/*" hidden>
+          <span class="tester-icon">⌕</span>
+          <strong>点击选择或拖拽一张图片 / 动图到这里测试</strong>
+          <span class="muted">支持 JPG / PNG / WebP / GIF / APNG</span>
+        </label>
+        <div id="testResult" class="test-result" hidden>
+          <div class="test-preview-wrap">
+            <img id="testPreview" alt="待测图片预览">
+            <div id="testVerdict" class="verdict-box"></div>
+          </div>
+          <div id="testScores" class="score-list"></div>
+          <div id="testMatchedWrap" class="matched-wrap" hidden>
+            <p class="muted">最接近的参考图：</p>
+            <img id="testMatchedThumb" alt="命中参考图">
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-settings" class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>全局拦截参数</h2>
+          <p>保存后立即生效，同步写入插件配置。</p>
+        </div>
+      </div>
+      <form id="settingsForm" class="card">
+        <div class="form-grid">
+          <label class="checkbox-row">
+            <input type="checkbox" id="cfgEnabled">
+            <span>启用本地图片拦截</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="cfgDeductQuota">
+            <span>命中拦截时也扣除当日使用次数</span>
+          </label>
+          <label>生效指令范围
+            <select id="cfgScope">
+              <option value="all">全部单图处理指令（含对称、加速、倒放等）</option>
+              <option value="mirror_only">仅对称类指令（对称/左/右/上/下对称）</option>
+            </select>
+          </label>
+          <label>默认相似度阈值（0.30 ~ 0.98，推荐 0.68）
+            <input type="number" id="cfgThreshold" min="0.30" max="0.98" step="0.01" required>
+          </label>
+          <label>白名单领先差值 Margin（0.00 ~ 0.50，推荐 0.05）
+            <input type="number" id="cfgMargin" min="0.00" max="0.50" step="0.01" required>
+          </label>
+          <label>默认娱乐禁言秒数（0 表示仅提示不禁言）
+            <input type="number" id="cfgBanSeconds" min="0" max="2592000" step="1" required>
+          </label>
+        </div>
+        <div class="model-detail" id="modelDetail"></div>
+        <div class="actions">
+          <button type="button" id="reloadBtn" class="btn secondary">重新加载</button>
+          <button type="submit" id="saveSettingsBtn" class="btn primary">保存设置</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="tab-logs" class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>最近拦截与检测记录</h2>
+          <p>保留本次运行最近 30 条记录，不存储群号、用户 QQ 号或原图内容。</p>
+        </div>
+        <button type="button" id="refreshLogsBtn" class="btn secondary">刷新</button>
+      </div>
+      <div class="card table-wrap">
+        <div id="logsContainer"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/api/plugin/page/bridge-sdk.js"></script>
+  <script src="app.js?v=1"></script>
+</body>
+</html>
