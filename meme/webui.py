@@ -113,7 +113,11 @@ class PicToolboxWebUI:
                 raise ValueError("请求格式错误")
             async with self.lock:
                 self.plugin.apply_guard_settings(body)
-            return {"status": "ok", "data": self._document(), "message": "设置已保存并立即生效"}
+            return {
+                "status": "ok",
+                "data": {**self._document(), "message": "设置已保存并立即生效"},
+                "message": "设置已保存并立即生效",
+            }
         except Exception as exc:
             return {"status": "error", "message": str(exc)[:200]}
 
@@ -132,11 +136,12 @@ class PicToolboxWebUI:
                     threshold=body.get("threshold"),
                     enabled=bool(body.get("enabled", True)),
                 )
+            msg = f"分类「{rule.name}」已保存"
             return {
                 "status": "ok",
-                "data": self._document(),
+                "data": {**self._document(), "rule": rule.to_dict(), "message": msg},
                 "rule": rule.to_dict(),
-                "message": f"分类「{rule.name}」已保存",
+                "message": msg,
             }
         except Exception as exc:
             return {"status": "error", "message": str(exc)[:200]}
@@ -154,7 +159,11 @@ class PicToolboxWebUI:
                 ok = self.plugin._guard.delete_rule(rule_id, remove_files=True)
             if not ok:
                 raise ValueError("分类不存在")
-            return {"status": "ok", "data": self._document(), "message": "分类已删除"}
+            return {
+                "status": "ok",
+                "data": {**self._document(), "message": "分类已删除"},
+                "message": "分类已删除",
+            }
         except Exception as exc:
             return {"status": "error", "message": str(exc)[:200]}
 
@@ -173,7 +182,12 @@ class PicToolboxWebUI:
                     None, self.plugin._guard.add_ref, scope, raw_bytes, filename
                 )
             msg = "该参考图已存在（自动去重）" if item.get("duplicate") else "参考图已上传并完成特征提取"
-            return {"status": "ok", "data": self._document(), "item": item, "message": msg}
+            return {
+                "status": "ok",
+                "data": {**self._document(), "item": item, "message": msg},
+                "item": item,
+                "message": msg,
+            }
         except Exception as exc:
             logger.warning(f"[pic_toolbox] 上传参考图失败: {exc}")
             return {"status": "error", "message": str(exc)[:200]}
@@ -190,7 +204,11 @@ class PicToolboxWebUI:
                 ok = self.plugin._guard.delete_ref(scope, ref_id)
             if not ok:
                 raise ValueError("参考图不存在")
-            return {"status": "ok", "data": self._document(), "message": "参考图已删除"}
+            return {
+                "status": "ok",
+                "data": {**self._document(), "message": "参考图已删除"},
+                "message": "参考图已删除",
+            }
         except Exception as exc:
             return {"status": "error", "message": str(exc)[:200]}
 

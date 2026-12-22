@@ -13,11 +13,16 @@ function toast(text, type = '') {
 }
 
 function unwrap(response) {
-  const value = response?.data?.status ? response.data : response;
-  if (value?.status !== 'ok') {
-    throw new Error(value?.message || '请求未完成');
+  if (response?.status === 'error') {
+    throw new Error(response.message || '请求未完成');
   }
-  return value;
+  if (response?.data?.status === 'error') {
+    throw new Error(response.data.message || '请求未完成');
+  }
+  if (response?.status === 'ok' && response.data !== undefined) {
+    return response.data;
+  }
+  return response;
 }
 
 async function apiGet(path, params = {}) {
@@ -52,9 +57,9 @@ async function loadThumb(scope, refId, imgEl) {
     return;
   }
   try {
-    const res = await apiGet('thumb', { scope, id: refId });
-    thumbCache.set(key, res.data.data_url);
-    imgEl.src = res.data.data_url;
+    const data = await apiGet('thumb', { scope, id: refId });
+    thumbCache.set(key, data.data_url);
+    imgEl.src = data.data_url;
   } catch {
     imgEl.alt = '加载失败';
   }
@@ -72,13 +77,13 @@ async function uploadFiles(scope, fileList) {
     const file = files[i];
     toast(`正在上传并提取特征 (${i + 1}/${files.length}): ${file.name}…`);
     const b64 = await fileToBase64(file);
-    const res = await apiPost('upload', {
+    const data = await apiPost('upload', {
       scope,
       filename: file.name,
       data_base64: b64,
     });
-    state = res.data;
-    if (res.item?.duplicate) dup += 1;
+    state = data.state || data;
+    if (data.item?.duplicate) dup += 1;
     else ok += 1;
   }
   renderAll();
@@ -131,11 +136,11 @@ function renderThumbGrid(container, scope, refs) {
     del.title = '删除该参考图';
     del.onclick = async () => {
       try {
-        const res = await apiPost('delete_ref', { scope, id: ref.id });
+        const data = await apiPost('delete_ref', { scope, id: ref.id });
         thumbCache.delete(`${scope}/${ref.id}`);
-        state = res.data;
+        state = data.state || data;
         renderAll();
-        toast(res.message || '已删除', 'ok');
+        toast(data.message || '已删除', 'ok');
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -214,10 +219,10 @@ function renderRules() {
     delBtn.onclick = async () => {
       if (!confirm(`确定删除分类「${rule.name}」及其全部参考图吗？`)) return;
       try {
-        const res = await apiPost('rule_delete', { id: rule.id });
-        state = res.data;
+        const data = await apiPost('rule_delete', { id: rule.id });
+        state = data.state || data;
         renderAll();
-        toast(res.message || '分类已删除', 'ok');
+        toast(data.message || '分类已删除', 'ok');
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -271,7 +276,7 @@ function renderRules() {
       form.onsubmit = async e => {
         e.preventDefault();
         try {
-          const res = await apiPost('rule_upsert', {
+          const data = await apiPost('rule_upsert', {
             id: rule.id,
             name: nameF.input.value.trim(),
             reply: replyF.input.value.trim(),
@@ -280,9 +285,9 @@ function renderRules() {
             enabled: enF.input.checked,
           });
           openEditId = '';
-          state = res.data;
+          state = data.state || data;
           renderAll();
-          toast(res.message || '已保存', 'ok');
+          toast(data.message || '已保存', 'ok');
         } catch (err) {
           toast(err.message, 'error');
         }
@@ -385,8 +390,8 @@ function renderAll() {
 }
 
 async function refreshState() {
-  const res = await apiGet('state');
-  state = res.data;
+  const data = await apiGet('state');
+  state = data.state || data;
   renderAll();
 }
 
@@ -398,8 +403,7 @@ async function runTestFile(file) {
   toast(`正在本地 CPU 推理测试：${file.name}…`);
   const dataUrl = await fileToBase64(file);
   $('testPreview').src = dataUrl;
-  const res = await apiPost('test', { filename: file.name, data_base64: dataUrl });
-  const r = res.data;
+  const r = await apiPost('test', { filename: file.name, data_base64: dataUrl });
 
   const verdict = $('testVerdict');
   verdict.className = 'verdict-box ' + (r.blocked ? 'blocked' : 'passed');
@@ -484,18 +488,18 @@ $('cancelNewRule').onclick = () => {
 $('newRuleForm').onsubmit = async e => {
   e.preventDefault();
   try {
-    const res = await apiPost('rule_upsert', {
+    const data = await apiPost('rule_upsert', {
       name: $('newRuleName').value.trim(),
       reply: $('newRuleReply').value.trim(),
       ban_seconds: $('newRuleBan').value.trim() === '' ? null : Number($('newRuleBan').value),
       threshold: $('newRuleThreshold').value.trim() === '' ? null : Number($('newRuleThreshold').value),
       enabled: true,
     });
-    state = res.data;
+    state = data.state || data;
     $('newRuleForm').reset();
     $('newRuleForm').hidden = true;
     renderAll();
-    toast(res.message || '分类已创建', 'ok');
+    toast(data.message || '分类已创建', 'ok');
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -539,7 +543,7 @@ $('testerDrop').addEventListener('drop', async e => {
 $('settingsForm').onsubmit = async e => {
   e.preventDefault();
   try {
-    const res = await apiPost('settings', {
+    const data = await apiPost('settings', {
       enable_content_guard: $('cfgEnabled').checked,
       guard_deduct_quota: $('cfgDeductQuota').checked,
       guard_scope: $('cfgScope').value,
@@ -548,9 +552,9 @@ $('settingsForm').onsubmit = async e => {
       guard_ban_seconds: Number($('cfgBanSeconds').value),
       guard_ban_probability: Number($('cfgBanProb').value),
     });
-    state = res.data;
+    state = data.state || data;
     renderAll();
-    toast(res.message || '设置已保存', 'ok');
+    toast(data.message || '设置已保存', 'ok');
   } catch (err) {
     toast(err.message, 'error');
   }
