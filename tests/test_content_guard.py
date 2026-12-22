@@ -408,6 +408,19 @@ class ContentGuardUnitTests(unittest.TestCase):
                 self.assertIsNotNone(rule)
                 self.assertEqual(rule.reply, "禁止新梗")
 
+                # 7. 引用图片 + QQ 自动 @ 前缀发 @原发送者 /禁止 鼠鼠 -> 不截断关键词并直接入库
+                p4 = tmp_path / "r4.png"
+                p4.write_bytes(_img_bytes((240, 180, 20), pattern="blob"))
+                evt_quoted_at = _FakeEvent(
+                    sender_id="8888",
+                    admin=True,
+                    message_str="@原发送者 /禁止 鼠鼠",
+                    messages=[comp_mod.At(qq="12345"), comp_mod.Reply(chain=[comp_mod.Image(file=str(p4))])],
+                )
+                quoted_at_res = [item async for item in plugin.handle_all_commands(evt_quoted_at)]
+                self.assertIn("已加入「鼠鼠」", quoted_at_res[0][1])
+                self.assertEqual(len(plugin._guard.get_state()["rules"][1]["refs"]), 3)
+
         asyncio.run(run())
 
 

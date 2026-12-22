@@ -191,7 +191,11 @@ class PicToolboxPlugin(Star):
         elif msg.startswith("@"):
             parts = msg.split(None, 2)
             if len(parts) >= 2:
-                actual_cmd = parts[1].strip()
+                first_token = parts[1].strip()
+                if first_token.lstrip("/") in {"禁止", "拉黑图", "删黑图", "调速", "加速"} and len(parts) >= 3:
+                    actual_cmd = f"{first_token} {parts[2].strip()}"
+                else:
+                    actual_cmd = first_token
 
         # 去掉可能的前导 /
         cmd_text = actual_cmd.lstrip("/").strip()
