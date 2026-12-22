@@ -237,12 +237,29 @@ class ContentGuard:
         self._model_error = ""
         self._rules: list[GuardRule] = []
         self._cache: dict[str, dict] = {}
+        self._rules_mtime_ns: int = -1
+        self._cache_mtime_ns: int = -1
         self._recent: deque[dict] = deque(maxlen=RECENT_LOG_LIMIT)
 
         self.refs_dir.mkdir(parents=True, exist_ok=True)
         self.allow_dir.mkdir(parents=True, exist_ok=True)
         self._load_rules_locked()
         self._load_cache_locked()
+
+    @staticmethod
+    def _file_mtime_ns(path: Path) -> int:
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return -1
+
+    def _reload_if_changed_locked(self) -> None:
+        rules_mtime = self._file_mtime_ns(self.rules_path)
+        if rules_mtime != self._rules_mtime_ns:
+            self._load_rules_locked()
+        cache_mtime = self._file_mtime_ns(self.cache_path)
+        if cache_mtime != self._cache_mtime_ns:
+            self._load_cache_locked()
 
     # ── 配置与状态 ───────────────────────────────────
 
@@ -304,6 +321,7 @@ class ContentGuard:
                 )
             )
         self._rules = loaded
+        self._rules_mtime_ns = self._file_mtime_ns(self.rules_path)
         for rule in self._rules:
             (self.refs_dir / rule.id).mkdir(parents=True, exist_ok=True)
 
@@ -312,26 +330,32 @@ class ContentGuard:
             self.rules_path,
             {"version": 1, "rules": [rule.to_dict() for rule in self._rules]},
         )
+        self._rules_mtime_ns = self._file_mtime_ns(self.rules_path)
         for rule in self._rules:
             (self.refs_dir / rule.id).mkdir(parents=True, exist_ok=True)
 
     def _load_cache_locked(self) -> None:
         if not self.cache_path.exists():
             self._cache = {}
+            self._cache_mtime_ns = -1
             return
         try:
             raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
         except Exception:
             self._cache = {}
+            self._cache_mtime_ns = self._file_mtime_ns(self.cache_path)
             return
         if not isinstance(raw, dict) or raw.get("version") != CACHE_VERSION:
             self._cache = {}
+            self._cache_mtime_ns = self._file_mtime_ns(self.cache_path)
             return
         entries = raw.get("entries")
         self._cache = entries if isinstance(entries, dict) else {}
+        self._cache_mtime_ns = self._file_mtime_ns(self.cache_path)
 
     def _save_cache_locked(self) -> None:
         _write_json_atomic(self.cache_path, {"version": CACHE_VERSION, "entries": self._cache})
+        self._cache_mtime_ns = self._file_mtime_ns(self.cache_path)
 
     def _resolve_model_path(self) -> Path | None:
         candidates: list[Path] = []
@@ -445,6 +469,7 @@ class ContentGuard:
         if not key:
             return None
         with self._lock:
+            self._reload_if_changed_locked()
             for rule in self._rules:
                 if rule.id == key or rule.name == key:
                     return rule
@@ -704,6 +729,7 @@ class ContentGuard:
     def _collect_entries(self) -> tuple[dict[str, list[dict]], list[dict], bool]:
         cache_dirty = False
         with self._lock:
+            self._reload_if_changed_locked()
             rules = [GuardRule(**r.to_dict()) for r in self._rules]
             active_keys: set[str] = set()
 
@@ -755,6 +781,7 @@ class ContentGuard:
         sha = hashlib.sha256(raw_bytes).hexdigest()
 
         with self._lock:
+            self._reload_if_changed_locked()
             rules = [GuardRule(**r.to_dict()) for r in self._rules]
             default_threshold = self.default_threshold
             margin = self.allow_margin
@@ -981,6 +1008,7 @@ class ContentGuard:
 
     def get_state(self) -> dict:
         with self._lock:
+            self._reload_if_changed_locked()
             rules = [GuardRule(**r.to_dict()) for r in self._rules]
             recent = list(reversed(self._recent))
         rule_docs = []
