@@ -141,6 +141,9 @@
           <label>默认娱乐禁言秒数（0 表示仅提示不禁言）
             <input type="number" id="cfgBanSeconds" min="0" max="2592000" step="1" required>
           </label>
+          <label>禁言触发概率（0 ~ 1，与文案二选一）
+            <input type="number" id="cfgBanProb" min="0" max="1" step="0.05" required>
+          </label>
         </div>
         <div class="model-detail" id="modelDetail"></div>
         <div class="actions">
@@ -165,6 +168,6 @@
   </main>
 
   <script src="/api/plugin/page/bridge-sdk.js"></script>
-  <script src="app.js?v=1"></script>
+  <script src="app.js?v=2"></script>
 </body>
 </html>

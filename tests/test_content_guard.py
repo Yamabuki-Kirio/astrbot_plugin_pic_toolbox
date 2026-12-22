@@ -249,6 +249,7 @@ class ContentGuardUnitTests(unittest.TestCase):
                         "enable_content_guard": True,
                         "guard_scope": "all",
                         "guard_ban_seconds": 30,
+                        "guard_ban_probability": 1.0,
                         "guard_deduct_quota": False,
                     },
                 )
@@ -259,17 +260,41 @@ class ContentGuardUnitTests(unittest.TestCase):
                 bad_path.write_bytes(bad_bytes)
                 plugin._guard.add_ref("xiongmiao", bad_bytes, "ref.png")
 
-                # 命中拦截：跳过处理、不扣次、回复固定文案、触发 30s 禁言
+                # 命中拦截（概率 1.0 且权限足够）：仅禁言 30s，不发「禁止熊喵喵」，不扣次
                 evt = _FakeEvent(
                     bot=bot,
                     message_str="对称",
                     messages=[comp_mod.Reply(chain=[comp_mod.Image(file=str(bad_path))])],
                 )
                 results = [item async for item in plugin.handle_all_commands(evt)]
-                self.assertEqual(results, [("plain", "禁止熊喵喵")])
+                self.assertEqual(results, [])
                 self.assertEqual(bot.bans, [(10001, 20002, 30)])
                 self.assertEqual(plugin._quota.usage_of("20002")[0], 0)
                 self.assertEqual(len(plugin._guard.get_state()["recent"]), 1)
+                self.assertTrue(plugin._guard.get_state()["recent"][0]["banned"])
+
+                # 概率 0.0：仅发固定文案，不触发禁言
+                plugin.apply_guard_settings({"guard_ban_probability": 0.0})
+                evt_text = _FakeEvent(
+                    bot=bot,
+                    message_str="对称",
+                    messages=[comp_mod.Reply(chain=[comp_mod.Image(file=str(bad_path))])],
+                )
+                text_results = [item async for item in plugin.handle_all_commands(evt_text)]
+                self.assertEqual(text_results, [("plain", "禁止熊喵喵")])
+                self.assertEqual(len(bot.bans), 1)
+
+                # 概率 1.0 但 Bot 无权限：自动降级为发送固定文案
+                plugin.apply_guard_settings({"guard_ban_probability": 1.0})
+                no_perm_bot = _FakeBot({"99999": "member", "20002": "member"})
+                evt_fallback = _FakeEvent(
+                    bot=no_perm_bot,
+                    message_str="对称",
+                    messages=[comp_mod.Reply(chain=[comp_mod.Image(file=str(bad_path))])],
+                )
+                fb_results = [item async for item in plugin.handle_all_commands(evt_fallback)]
+                self.assertEqual(fb_results, [("plain", "禁止熊喵喵")])
+                self.assertEqual(no_perm_bot.bans, [])
 
                 # 改为 mirror_only 后，非对称指令 /反色 应正常放行并扣次
                 plugin.apply_guard_settings({"guard_scope": "mirror_only"})
@@ -316,6 +341,72 @@ class ContentGuardUnitTests(unittest.TestCase):
                     res_ok = await plugin._webui.state()
                     self.assertEqual(res_ok["status"], "ok")
                     self.assertEqual(res_ok["data"]["settings"]["guard_ban_seconds"], 30)
+                    self.assertEqual(res_ok["data"]["settings"]["guard_ban_probability"], 1.0)
+
+        asyncio.run(run())
+
+    def test_ban_keyword_command_and_continuous_upload_session(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                mod, comp_mod = _load_plugin_module(tmp_path)
+                plugin = mod.PicToolboxPlugin(types.SimpleNamespace(), config={})
+                plugin._guard._custom_embedder = _color_embedder
+
+                p1 = tmp_path / "r1.png"
+                p2 = tmp_path / "r2.png"
+                p3 = tmp_path / "r3.png"
+                p1.write_bytes(_img_bytes((20, 180, 60), pattern="blob"))
+                p2.write_bytes(_img_bytes((20, 60, 210), pattern="circle"))
+                p3.write_bytes(_img_bytes((180, 40, 180), pattern="blob"))
+
+                # 1. 不带图发 /禁止 鼠鼠 -> 进入连续上传模式
+                evt_start = _FakeEvent(sender_id="8888", admin=True, message_str="/禁止 鼠鼠")
+                start_res = [item async for item in plugin.handle_all_commands(evt_start)]
+                self.assertIn("连续上传代表图模式", start_res[0][1])
+
+                # 2. 管理员发裸图（message_str=""）-> 自动入库
+                evt_img1 = _FakeEvent(sender_id="8888", admin=True, message_str="", messages=[comp_mod.Image(file=str(p1))])
+                img1_res = [item async for item in plugin.handle_all_commands(evt_img1)]
+                self.assertTrue(evt_img1.stopped)
+                self.assertIn("新增 1 张", img1_res[0][1])
+
+                # 3. 同群非管理员发图 -> 不被捕获
+                evt_other = _FakeEvent(sender_id="7777", admin=False, message_str="", messages=[comp_mod.Image(file=str(p2))])
+                other_res = [item async for item in plugin.handle_all_commands(evt_other)]
+                self.assertEqual(other_res, [])
+                self.assertFalse(evt_other.stopped)
+
+                # 4. 管理员一条消息发 2 张图（含重复）-> 新增 1 + 重复 1
+                evt_multi = _FakeEvent(
+                    sender_id="8888",
+                    admin=True,
+                    message_str="",
+                    messages=[comp_mod.Image(file=str(p1)), comp_mod.Image(file=str(p2))],
+                )
+                multi_res = [item async for item in plugin.handle_all_commands(evt_multi)]
+                self.assertIn("新增 1 张", multi_res[0][1])
+                self.assertIn("重复跳过 1 张", multi_res[0][1])
+
+                # 5. 发「完成」退出会话
+                evt_done = _FakeEvent(sender_id="8888", admin=True, message_str="完成")
+                done_res = [item async for item in plugin.handle_all_commands(evt_done)]
+                self.assertIn("新增 2 张", done_res[0][1])
+                self.assertIn("重复跳过 1 张", done_res[0][1])
+                self.assertEqual(len(plugin._guard.get_state()["rules"][1]["refs"]), 2)
+
+                # 6. 带图发 /禁止 新梗 -> 自动创建分类「新梗」(回复「禁止新梗」) 并立即入库
+                evt_inline = _FakeEvent(
+                    sender_id="8888",
+                    admin=True,
+                    message_str="/禁止 新梗",
+                    messages=[comp_mod.Image(file=str(p3))],
+                )
+                inline_res = [item async for item in plugin.handle_all_commands(evt_inline)]
+                self.assertIn("已加入「新梗」", inline_res[0][1])
+                rule = plugin._guard.get_rule("新梗")
+                self.assertIsNotNone(rule)
+                self.assertEqual(rule.reply, "禁止新梗")
 
         asyncio.run(run())
 

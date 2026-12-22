@@ -85,7 +85,18 @@
       "max": 600,
       "step": 5
     },
-    "hint": "仅在群聊且 Bot 权限足够时生效，权限不足会自动降级为仅发送固定文案；设为 0 表示仅提示不禁言"
+    "hint": "仅在群聊且 Bot 权限足够时生效；设为 0 表示只发固定文案不禁言"
+  },
+  "guard_ban_probability": {
+    "description": "命中后禁言概率（与文案二选一）",
+    "type": "float",
+    "default": 0.5,
+    "slider": {
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05
+    },
+    "hint": "0.5 表示 50% 只禁言不发文字、50% 只发「禁止xxx」不禁言；抽中禁言但无权限或失败时自动降级发送固定文案"
   },
   "guard_deduct_quota": {
     "description": "命中拦截后是否扣当日次数",

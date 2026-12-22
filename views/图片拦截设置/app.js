@@ -313,10 +313,12 @@ function renderSettings() {
   $('cfgThreshold').value = s.guard_threshold;
   $('cfgMargin').value = s.guard_allow_margin;
   $('cfgBanSeconds').value = s.guard_ban_seconds;
+  $('cfgBanProb').value = s.guard_ban_probability ?? 0.5;
 
   $('statEnabled').textContent = s.enable_content_guard ? '已开启' : '已关闭';
   $('statScope').textContent = s.guard_scope === 'mirror_only' ? '仅对称类' : '全部单图指令';
-  $('statBan').textContent = s.guard_ban_seconds > 0 ? `${s.guard_ban_seconds} 秒` : '仅提示';
+  const probPct = Math.round((s.guard_ban_probability ?? 0.5) * 100);
+  $('statBan').textContent = s.guard_ban_seconds > 0 ? `${s.guard_ban_seconds}s · ${probPct}%` : '仅文案';
   $('statQuota').textContent = s.guard_deduct_quota ? '扣除 1 次' : '不扣次';
 
   const m = state.model || {};
@@ -353,7 +355,9 @@ function renderLogs() {
   const tbody = table.createTBody();
   rows.forEach(r => {
     const tr = tbody.insertRow();
-    const banText = !r.blocked ? '—' : (r.banned ? '已禁言' : (r.ban_reason || '未禁言'));
+    const banText = !r.blocked
+      ? '—'
+      : (r.banned ? '仅禁言' : (r.ban_reason === 'prob_text' ? '仅文案' : `降级文案(${r.ban_reason || '未禁言'})`));
     [
       r.time,
       r.cmd,
@@ -542,6 +546,7 @@ $('settingsForm').onsubmit = async e => {
       guard_threshold: Number($('cfgThreshold').value),
       guard_allow_margin: Number($('cfgMargin').value),
       guard_ban_seconds: Number($('cfgBanSeconds').value),
+      guard_ban_probability: Number($('cfgBanProb').value),
     });
     state = res.data;
     renderAll();

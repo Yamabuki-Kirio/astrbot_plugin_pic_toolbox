@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import random
 import re
 import time
 import uuid
@@ -75,8 +76,14 @@ class PicToolboxPlugin(Star):
             self._guard_ban_seconds = max(0, min(2592000, int(config.get("guard_ban_seconds", 30))))
         except (TypeError, ValueError):
             self._guard_ban_seconds = 30
+        try:
+            raw_prob = config.get("guard_ban_probability", 0.5)
+            self._guard_ban_probability = 0.5 if isinstance(raw_prob, bool) else max(0.0, min(1.0, float(raw_prob)))
+        except (TypeError, ValueError):
+            self._guard_ban_probability = 0.5
         self._guard_deduct_quota = bool(config.get("guard_deduct_quota", False))
         self._guard_model_path = str(config.get("guard_model_path", "") or "").strip()
+        self._pending_guard_uploads: dict[tuple[str, str], dict] = {}
         self._guard = ContentGuard(
             TMP_DIR,
             model_path=self._guard_model_path,
@@ -102,6 +109,7 @@ class PicToolboxPlugin(Star):
             "guard_threshold": self._guard.default_threshold,
             "guard_allow_margin": self._guard.allow_margin,
             "guard_ban_seconds": self._guard_ban_seconds,
+            "guard_ban_probability": self._guard_ban_probability,
             "guard_deduct_quota": self._guard_deduct_quota,
             "guard_model_path": self._guard_model_path,
         }
@@ -119,6 +127,11 @@ class PicToolboxPlugin(Star):
             if isinstance(raw_ban, bool):
                 raise ValueError("禁言秒数格式错误")
             self._guard_ban_seconds = max(0, min(2592000, int(raw_ban)))
+        if "guard_ban_probability" in values:
+            raw_prob = values["guard_ban_probability"]
+            if isinstance(raw_prob, bool):
+                raise ValueError("禁言概率格式错误")
+            self._guard_ban_probability = max(0.0, min(1.0, round(float(raw_prob), 4)))
         if "guard_deduct_quota" in values:
             self._guard_deduct_quota = bool(values["guard_deduct_quota"])
         th = values.get("guard_threshold") if "guard_threshold" in values else None
@@ -136,6 +149,7 @@ class PicToolboxPlugin(Star):
             self._config["guard_threshold"] = self._guard_threshold
             self._config["guard_allow_margin"] = self._guard_allow_margin
             self._config["guard_ban_seconds"] = self._guard_ban_seconds
+            self._config["guard_ban_probability"] = self._guard_ban_probability
             self._config["guard_deduct_quota"] = self._guard_deduct_quota
             self._config["guard_model_path"] = self._guard_model_path
             saver = getattr(self._config, "save_config", None)
@@ -182,6 +196,33 @@ class PicToolboxPlugin(Star):
         # 去掉可能的前导 /
         cmd_text = actual_cmd.lstrip("/").strip()
 
+        # ── /禁止 连续传图会话（需先于空文本 return 检查）────────
+        session_key = (self._extract_group_id(event) or "private", self._extract_user_id(event))
+        now = time.time()
+        for k in [k for k, v in self._pending_guard_uploads.items() if v["expires_at"] <= now]:
+            self._pending_guard_uploads.pop(k, None)
+        pending = self._pending_guard_uploads.get(session_key)
+        if pending is not None and self._is_admin_event(event):
+            if cmd_text in {"完成", "结束", "取消", "退出"}:
+                self._pending_guard_uploads.pop(session_key, None)
+                event.stop_event()
+                yield event.plain_result(
+                    f"已结束「{pending['rule_name']}」参考图录入（本次新增 {pending['added']} 张，重复跳过 {pending['dup']} 张）。"
+                )
+                return
+            if not actual_cmd.startswith("/"):
+                upload_sources = self._extract_all_image_urls(event)
+                if not upload_sources and not cmd_text:
+                    onebot_source = await self._extract_onebot_quoted_source(event)
+                    if onebot_source:
+                        upload_sources = [onebot_source]
+                if upload_sources:
+                    pending["expires_at"] = now + 120.0
+                    event.stop_event()
+                    async for r in self._ingest_guard_refs(event, pending["rule_id"], pending["rule_name"], upload_sources, session=pending):
+                        yield r
+                    return
+
         # 单独发送图片或 QQ 表情时 message_str 可能为空。
         # 没有指令文本就直接忽略，避免后续 split()[0] 越界。
         if not cmd_text:
@@ -191,7 +232,7 @@ class PicToolboxPlugin(Star):
             "万花筒", "像素化", "浮雕", "油画", "故障风", "反色",
             "左右翻转", "上下翻转", "顺时针", "逆时针", "对称",
             "左对称", "右对称", "上对称", "下对称", "摸头", "发射", "调速", "加速", "倒放",
-            "拉黑图", "放行图", "测黑图",
+            "禁止", "拉黑图", "放行图", "测黑图",
         }
         if (
             (not quoted_image_url or quoted_image_url.startswith("qqface://"))
@@ -205,11 +246,11 @@ class PicToolboxPlugin(Star):
         if actual_cmd.startswith("/"):
             head, *rest = cmd_text.split(maxsplit=1)
             arg = rest[0].strip() if rest else ""
-            if head in {"拉黑图", "放行图", "黑图列表", "删黑图", "测黑图"}:
+            if head in {"禁止", "拉黑图", "放行图", "黑图列表", "删黑图", "测黑图"}:
                 if not self._is_admin_event(event):
                     return
                 event.stop_event()
-                async for r in self._handle_guard_admin(event, head, arg, quoted_image_url):
+                async for r in self._handle_guard_admin(event, head, arg, quoted_image_url, session_key=session_key):
                     yield r
                 return
 
@@ -571,6 +612,23 @@ class PicToolboxPlugin(Star):
         return None
 
     @staticmethod
+    def _extract_all_image_urls(event: AstrMessageEvent) -> list[str]:
+        urls: list[str] = []
+        for comp in event.get_messages():
+            if isinstance(comp, Comp.Image):
+                url = getattr(comp, "url", None) or getattr(comp, "file", None)
+                if url:
+                    urls.append(url)
+            elif isinstance(comp, Comp.Face):
+                source = make_qq_face_source(getattr(comp, "id", None))
+                if source:
+                    urls.append(source)
+        if urls:
+            return urls
+        quoted = PicToolboxPlugin._extract_quoted_image_url(event)
+        return [quoted] if quoted else []
+
+    @staticmethod
     def _extract_image_url(event: AstrMessageEvent) -> str | None:
         quoted = PicToolboxPlugin._extract_quoted_image_url(event)
         if quoted:
@@ -702,14 +760,20 @@ class PicToolboxPlugin(Star):
                         if guard_res.ban_seconds is not None
                         else self._guard_ban_seconds
                     )
-                    banned, ban_reason = await try_group_ban(event, ban_duration)
+                    roll_ban = ban_duration > 0 and random.random() < self._guard_ban_probability
+                    banned = False
+                    ban_reason = "prob_text"
+                    if roll_ban:
+                        banned, ban_reason = await try_group_ban(event, ban_duration)
                     self._guard.record_check(
                         label, guard_res, banned=banned, ban_reason=ban_reason
                     )
                     if self._guard_deduct_quota:
                         self._quota.commit(user_id, reserved=reserved_quota)
                         committed = True
-                    yield event.plain_result(guard_res.reply)
+                    # 禁言与「禁止xxx」二选一：禁言成功则不再发文字，未抽中或禁言失败则发固定文案
+                    if not banned:
+                        yield event.plain_result(guard_res.reply)
                     return
 
             ext = ".gif" if _is_gif(input_path) else ".png"
@@ -833,18 +897,90 @@ class PicToolboxPlugin(Star):
         except OSError:
             pass
 
+    async def _ingest_guard_refs(
+        self,
+        event: AstrMessageEvent,
+        scope_id: str,
+        label_name: str,
+        sources: list[str],
+        *,
+        session: dict | None = None,
+    ):
+        loop = asyncio.get_event_loop()
+        added = 0
+        dup = 0
+        failed = 0
+        last_id = ""
+        embedded = False
+        for image_url in sources:
+            uid = uuid.uuid4().hex[:8]
+            tmp_path = os.path.join(TMP_DIR, f"pt_guard_{os.getpid()}_{uid}.tmp")
+            try:
+                ok = await loop.run_in_executor(None, _download_sync, image_url, tmp_path)
+                if not ok:
+                    failed += 1
+                    continue
+                raw_bytes = Path(tmp_path).read_bytes()
+                item = await loop.run_in_executor(
+                    None, self._guard.add_ref, scope_id, raw_bytes, "qq_upload.png"
+                )
+                last_id = item["id"]
+                embedded = bool(item.get("embedded"))
+                if item.get("duplicate"):
+                    dup += 1
+                else:
+                    added += 1
+            except Exception as exc:
+                logger.warning(f"[pic_toolbox] 录入参考图失败: {exc}")
+                failed += 1
+            finally:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+        if session is not None:
+            session["added"] += added
+            session["dup"] += dup
+            parts = []
+            if added:
+                parts.append(f"新增 {added} 张")
+            if dup:
+                parts.append(f"重复跳过 {dup} 张")
+            if failed:
+                parts.append(f"失败 {failed} 张")
+            summary = "，".join(parts) or "未识别到有效图片"
+            yield event.plain_result(
+                f"已录入「{label_name}」（{summary}；本次累计 {session['added']} 张）。可继续发图，或发「完成」结束。"
+            )
+            return
+
+        if len(sources) == 1 and failed == 0:
+            if dup:
+                yield event.plain_result(f"该图片已在「{label_name}」参考库中（ID: {last_id}）。")
+            else:
+                state_tip = "已完成 DINOv2 特征提取" if embedded else "已保存（当前仅 dHash 模式）"
+                yield event.plain_result(f"已加入「{label_name}」参考库（ID: {last_id}，{state_tip}）。")
+        else:
+            yield event.plain_result(
+                f"已处理「{label_name}」参考图：新增 {added} 张，重复跳过 {dup} 张，失败 {failed} 张。"
+            )
+
     async def _handle_guard_admin(
         self,
         event: AstrMessageEvent,
         head: str,
         arg: str,
         quoted_image_url: str | None,
+        *,
+        session_key: tuple[str, str] = ("private", "unknown"),
     ):
         if head == "黑图列表":
             state = self._guard.get_state()
+            prob_pct = int(round(self._guard_ban_probability * 100))
             lines = [
                 f"拦截开关：{'开启' if self._enable_content_guard else '关闭'} | 模型：{state['model'].get('name') or state['model'].get('engine')}",
-                f"默认阈值：{self._guard.default_threshold:.2f} | 默认禁言：{self._guard_ban_seconds}s | 扣次：{'是' if self._guard_deduct_quota else '否'}",
+                f"默认阈值：{self._guard.default_threshold:.2f} | 默认禁言：{self._guard_ban_seconds}s | 禁言概率：{prob_pct}%（与文案二选一） | 扣次：{'是' if self._guard_deduct_quota else '否'}",
             ]
             for rule in state["rules"]:
                 status = "启用" if rule["enabled"] else "停用"
@@ -869,6 +1005,34 @@ class PicToolboxPlugin(Star):
                 scope_id = rule.id
             ok = self._guard.delete_ref(scope_id, ref_key)
             yield event.plain_result("已删除参考图。" if ok else "未找到对应参考图。")
+            return
+
+        if head in {"禁止", "拉黑图"}:
+            if not arg:
+                yield event.plain_result("用法：/禁止 <关键词>（可附带/引用图片，或不带图进入连续传图模式），例如 /禁止 鼠鼠")
+                return
+            rule = self._guard.get_rule(arg)
+            existed = rule is not None
+            if rule is None:
+                rule = self._guard.upsert_rule(name=arg, reply=f"禁止{arg}")
+
+            sources = [quoted_image_url] if quoted_image_url else self._extract_all_image_urls(event)
+            if sources:
+                async for r in self._ingest_guard_refs(event, rule.id, rule.name, sources):
+                    yield r
+                return
+
+            self._pending_guard_uploads[session_key] = {
+                "rule_id": rule.id,
+                "rule_name": rule.name,
+                "expires_at": time.time() + 120.0,
+                "added": 0,
+                "dup": 0,
+            }
+            prefix = f"已选中分类「{rule.name}」（回复「{rule.reply}」）" if existed else f"已创建分类「{rule.name}」（回复「{rule.reply}」）"
+            yield event.plain_result(
+                f"{prefix}。已进入连续上传代表图模式（120 秒内直接发送图片，可多张；发送「完成」或「取消」结束）。"
+            )
             return
 
         image_url = quoted_image_url or self._extract_image_url(event)
@@ -900,29 +1064,11 @@ class PicToolboxPlugin(Star):
                 return
 
             raw_bytes = Path(tmp_path).read_bytes()
-            if head == "放行图":
-                item = await loop.run_in_executor(
-                    None, self._guard.add_ref, ALLOW_SCOPE, raw_bytes, "qq_upload.png"
-                )
-                tip = "已存在（自动去重）" if item.get("duplicate") else f"已加入防误杀对照图（ID: {item['id']}）"
-                yield event.plain_result(tip)
-                return
-
-            # /拉黑图 <分类名>
-            if not arg:
-                yield event.plain_result("用法：引用图片发送 /拉黑图 <分类名>，例如 /拉黑图 熊喵喵")
-                return
-            rule = self._guard.get_rule(arg)
-            if rule is None:
-                rule = self._guard.upsert_rule(name=arg, reply=f"禁止{arg}")
             item = await loop.run_in_executor(
-                None, self._guard.add_ref, rule.id, raw_bytes, "qq_upload.png"
+                None, self._guard.add_ref, ALLOW_SCOPE, raw_bytes, "qq_upload.png"
             )
-            if item.get("duplicate"):
-                yield event.plain_result(f"该图片已在「{rule.name}」参考库中（ID: {item['id']}）。")
-            else:
-                state_tip = "已完成 DINOv2 特征提取" if item.get("embedded") else "已保存（当前仅 dHash 模式）"
-                yield event.plain_result(f"已加入「{rule.name}」参考库（ID: {item['id']}，{state_tip}）。")
+            tip = "已存在（自动去重）" if item.get("duplicate") else f"已加入防误杀对照图（ID: {item['id']}）"
+            yield event.plain_result(tip)
         except Exception as exc:
             yield event.plain_result(f"操作失败：{exc}")
         finally:
