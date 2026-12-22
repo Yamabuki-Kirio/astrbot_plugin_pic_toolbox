@@ -188,6 +188,24 @@ class ContentGuardUnitTests(unittest.TestCase):
             self.assertEqual(res.rule_name, "鼠鼠")
             self.assertEqual(res.match_type, "dinov2")
 
+            # 8 帧动图中目标仅出现在非首/中/尾的第 2 帧（idx=1），默认多帧采样仍应命中
+            multi_colors = [
+                (20, 200, 20),
+                (239, 21, 21),
+                (20, 120, 210),
+                (200, 200, 30),
+                (140, 30, 190),
+                (30, 200, 190),
+                (110, 110, 110),
+                (25, 45, 160),
+            ]
+            multi_gif = Path(tmp) / "anim8.gif"
+            multi_gif.write_bytes(_animated_gif_bytes(multi_colors))
+            self.assertEqual(len(sample_image_frames(multi_gif)), 8)
+            res8 = guard.check_image(multi_gif, "加速")
+            self.assertTrue(res8.blocked)
+            self.assertEqual(res8.rule_name, "鼠鼠")
+
             # 加入极相近白名单图，触发 margin 放行
             guard.add_ref(ALLOW_SCOPE, _img_bytes((236, 24, 24)), "near_allow.png")
             res_allow = guard.check_image(gif_path, "加速")

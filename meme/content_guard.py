@@ -46,8 +46,8 @@ DEFAULT_ALLOW_MARGIN = 0.05
 DEFAULT_DHASH_MAX_DIST = 4
 MAX_REF_BYTES = 15 * 1024 * 1024
 MAX_REFS_PER_SCOPE = 200
-MAX_SAMPLED_FRAMES = 3
-CACHE_VERSION = "dinov2s-cls224-v1"
+MAX_SAMPLED_FRAMES = 8
+CACHE_VERSION = "dinov2s-cls224-v2"
 RECENT_LOG_LIMIT = 30
 
 MIRROR_COMMAND_LABELS = {"对称", "左对称", "右对称", "上对称", "下对称"}
@@ -132,17 +132,22 @@ def sample_image_frames(source: str | Path | bytes, max_frames: int = MAX_SAMPLE
             return [_image_to_rgb(fixed)]
 
         if n_frames <= max_frames:
-            indices = list(range(n_frames))
+            target_indices = set(range(n_frames))
         elif max_frames == 1:
-            indices = [0]
+            target_indices = {0}
         else:
-            indices = sorted({round(i * (n_frames - 1) / (max_frames - 1)) for i in range(max_frames)})
+            target_indices = {round(i * (n_frames - 1) / (max_frames - 1)) for i in range(max_frames)}
 
+        # 顺序逐帧 seek 并转为完整 RGBA 再合成到白底，避免跳帧读取 GIF 增量帧导致残影或空白帧。
         frames: list[Image.Image] = []
-        for idx in indices:
+        last_needed = max(target_indices)
+        for idx in range(last_needed + 1):
             im.seek(idx)
-            frame = ImageOps.exif_transpose(im.copy())
-            frames.append(_image_to_rgb(frame))
+            frame_rgba = im.convert("RGBA")
+            if idx in target_indices:
+                canvas = Image.new("RGBA", frame_rgba.size, (255, 255, 255, 255))
+                canvas.alpha_composite(frame_rgba)
+                frames.append(ImageOps.exif_transpose(canvas.convert("RGB")))
         return frames
 
 
